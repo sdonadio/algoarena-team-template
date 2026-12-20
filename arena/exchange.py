@@ -52,6 +52,11 @@ class Exchange:
     #: more per trade. This trade-off IS the exchange game.
     taker_bps: float | None = None
     rebate_bps: float | None = None
+    #: World-market weeks (regions_enabled): the region this venue serves —
+    #: "TOKYO", "LONDON" or "US". In such a week the venue lists only that
+    #: region's instruments plus the 24h FX book; None = a global venue.
+    #: Ignored in every other week.
+    region: str | None = None
 
     # ── The hooks (override these) ──────────────────────────────────────
 
@@ -132,6 +137,9 @@ class _AdaptedExchangeServer(ExchangeServer):
     def __init__(self, policy: Exchange) -> None:
         super().__init__()
         self._policy = policy
+        if policy.region:                     # M14: a regional venue
+            self.regions.set_venue_region(policy.region)
+            self.regions.apply_venue_filter()
 
     async def _handle_place_order(self, ws, msg: PlaceOrder, team_id: str) -> None:
         try:

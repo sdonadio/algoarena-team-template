@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import plugins.securities.defaults  # noqa: F401  (the index members)
 from plugins import arena
+from plugins.instruments.spec import future_spec
 
 # The ten equities from plugins/securities/defaults.py, equally weighted.
 INDEX_MEMBERS: tuple[str, ...] = (
@@ -59,13 +60,20 @@ _BASE = index_level({
     for sym, entry in arena.securities.items()
 }) or 290.20
 
-arena.register_security(
-    id=ARENA10,
-    name="ARENA-10 Index Future",
-    asset_type="future",
+# The spec carries no margin / settlement figures: a flat-per-contract future
+# without `margin_per_contract` / `settle_every_ticks` uses the venue defaults
+# config.FUTURES_MARGIN_PER_CONTRACT ($40) and config.FUTURES_SETTLE_TICKS,
+# read live (exchange/margin.py, exchange/settlement.py) — so the env vars,
+# scenario overrides and tests that adjust them keep working.
+arena.register_instrument(
+    future_spec(
+        ARENA10, "ARENA-10 Index Future",
+        underlying="ARENA10_INDEX", multiplier=1.0, tick_size=0.01,
+        margin_model="flat_per_contract",
+    ),
+    arena10_price_fn,
     base_price=round(_BASE, 2),
     color="#facc15",
-    price_fn=arena10_price_fn,
     vol=None,          # derived from its members, not drawn independently
     # Priced AFTER the members every tick, so the index never lags them.
     # Registration order must not matter — see ArenaRegistry.tick_prices.

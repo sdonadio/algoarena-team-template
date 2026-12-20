@@ -46,6 +46,10 @@ POP_SIGMA = 0.18
 #: subscribe (not here) so allocation-math unit tests can set up freely.
 MAX_INDICATION_FRACTION = float(os.environ.get("IPO_MAX_INDICATION_FRACTION", "1.0"))
 
+#: M20 §20.6: anchors (commitments, allocated first and in full) may take at
+#: most this fraction of a deal, validated when the deal is built.
+MAX_ANCHOR_FRACTION = 0.5
+
 
 def pop_factor(symbol: str, seed: str | None = None) -> float:
     """true_value / offer multiplier, deterministic in (symbol, seed)."""
@@ -76,6 +80,24 @@ class IPOOffering:
     subs: dict[str, tuple[int, float]] = field(default_factory=dict)
     offer_price: float | None = None
     allocations: dict[str, int] = field(default_factory=dict)
+    # M13 §13.3 (new-issue path): "equity" (an IPO, the default) or "abs"
+    # (a deal tranche). `unit_value` is the cash per unit of quoted price —
+    # 1 for a share; 10 for a tranche quoted per 100 of $1,000 face — and
+    # `meta` carries the class's public terms (deal, rating, coupon).
+    kind: str = "equity"
+    unit_value: float = 1.0
+    meta: dict = field(default_factory=dict)
+    # M20 §20.6 (private-capital IPO exits), all defaulted: a deal with no
+    # anchors and no selling holder runs exactly the code path above.
+    anchors: dict[str, tuple[int, float]] = field(default_factory=dict)  # bot_id → (shares, lockup_days)
+    selling_holder: str = ""        # firm id selling secondary shares ("" = primary only)
+    secondary_shares: int = 0       # of `shares`, how many come from the selling holder
+    lockup_days: float = 0.0        # applies to the selling holder's retained stake
+    #: Accepted anchor commitments: bot_id → shares (IPOSubscribe anchor=true).
+    anchor_subs: dict[str, int] = field(default_factory=dict)
+    #: The listing's hidden fundamental per share when a fund sells (the
+    #: company's model value), instead of the pop_factor draw.
+    true_value: float | None = None
 
     @classmethod
     def from_event(cls, ev: dict) -> "IPOOffering | None":
@@ -108,6 +130,24 @@ class IPOOffering:
         return True, (f"indication recorded: {quantity} {self.symbol} "
                       f"up to ${px:.2f}")
 
+    def subscribe_anchor(self, bot_id: str, quantity: int) -> tuple[bool, str]:
+        """M20: an anchor accepts its commitment (any time the book is open).
+
+        An anchor is a commitment, not an indication: it is filled first and
+        in full at whatever the offer prices at, up to the shares offered.
+        """
+        if self.state != "open":
+            return False, f"{self.symbol} book is not open (state={self.state})"
+        offered = self.anchors.get(bot_id)
+        if offered is None:
+            return False, f"{bot_id} was not offered an anchor in {self.symbol}"
+        if quantity <= 0:
+            return False, "quantity must be positive"
+        q = min(int(quantity), int(offered[0]))
+        self.anchor_subs[bot_id] = q
+        return True, (f"anchor commitment recorded: {q} {self.symbol} at the "
+                      f"offer price (locked {offered[1]:g} days after listing)")
+
     def demand_at(self, price: float) -> int:
         return sum(q for q, mp in self.subs.values() if mp >= price)
 
@@ -118,6 +158,9 @@ class IPOOffering:
         actually pay; freed shares go back to the issuer (unsold), never to
         other bidders — nobody gets more than their indication.
         """
+        if self.anchor_subs:
+            self._price_and_allocate_anchored(cash_of)
+            return
         candidates = sorted({mp for _, mp in self.subs.values()}
                             | {self.range_lo}, reverse=True)
         offer = self.range_lo
@@ -147,17 +190,69 @@ class IPOOffering:
                 left -= 1
         # Affordability cap, applied last.
         for b in list(allocs):
-            afford = int(max(0.0, cash_of(b)) // offer)
+            afford = int(max(0.0, cash_of(b)) // (offer * self.unit_value))
             allocs[b] = min(allocs[b], afford)
+        self.allocations = {b: q for b, q in allocs.items() if q > 0}
+        self.state = "priced"
+
+    def _price_and_allocate_anchored(self, cash_of) -> None:
+        """M20 §20.6: anchors first, in full, at the offer; the rest pro rata.
+
+        The offer is the highest indication level whose demand fills the
+        shares the anchors leave (bottom of the range when it is not
+        filled). Anchors pay the offer whatever it is (capped by what they
+        can pay); the remaining shares are allocated exactly as a deal
+        without anchors allocates its whole book.
+        """
+        anchored = {b: q for b, q in self.anchor_subs.items() if q > 0}
+        remaining = max(0, self.shares - sum(anchored.values()))
+        candidates = sorted({mp for _, mp in self.subs.values()}
+                            | {self.range_lo}, reverse=True)
+        offer = self.range_lo
+        for p in candidates:
+            if self.demand_at(p) >= remaining:
+                offer = p
+                break
+        self.offer_price = offer
+        allocs: dict[str, int] = {}
+        for b, q in anchored.items():
+            afford = int(max(0.0, cash_of(b)) // (offer * self.unit_value))
+            allocs[b] = min(q, afford)
+        eligible = {b: q for b, (q, mp) in self.subs.items()
+                    if mp >= offer and b not in anchored}
+        total = sum(eligible.values())
+        rest: dict[str, int] = {}
+        if total <= remaining:
+            rest = dict(eligible)
+        elif remaining > 0:
+            shares_f = {b: q * remaining / total for b, q in eligible.items()}
+            rest = {b: int(v) for b, v in shares_f.items()}
+            left = remaining - sum(rest.values())
+            for b in sorted(shares_f,
+                            key=lambda b: (shares_f[b] - int(shares_f[b])),
+                            reverse=True):
+                if left <= 0:
+                    break
+                rest[b] += 1
+                left -= 1
+        for b in list(rest):
+            afford = int(max(0.0, cash_of(b)) // (offer * self.unit_value))
+            rest[b] = min(rest[b], afford)
+        allocs.update(rest)
         self.allocations = {b: q for b, q in allocs.items() if q > 0}
         self.state = "priced"
 
     def to_public(self) -> dict:
         """What everyone may see. The book's contents stay private."""
-        return {
+        out = {
             "symbol": self.symbol, "name": self.name, "shares": self.shares,
             "offer_range": [self.range_lo, self.range_hi],
             "window": [self.open_tick, self.close_tick],
             "list_tick": self.list_tick, "state": self.state,
             "offer_price": self.offer_price,
         }
+        if self.kind != "equity":
+            # M13 only: an equity IPO's public dict is unchanged on the wire.
+            out.update({"kind": self.kind, "unit_value": self.unit_value,
+                        **self.meta})
+        return out

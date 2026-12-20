@@ -66,6 +66,74 @@ def test_trader_on_fill_fires_only_for_own_trades(monkeypatch):
     assert owner.fills == [("buy", "AAPL", 2, 100.0)]
 
 
+class _ExpiryTrader(_CountingTrader):
+    def __init__(self, boom=False):
+        super().__init__()
+        self.expiries = []
+        self.boom = boom
+
+    def on_expiry(self, symbol, settlement_price, qty_closed):
+        if self.boom:
+            raise RuntimeError("student bug")
+        self.expiries.append((symbol, settlement_price, qty_closed))
+
+
+def test_on_expiry_is_routed_from_expiry_events(monkeypatch):
+    from shared.messages import SessionEvent
+    monkeypatch.setattr(trader_config, "TEAM_ID", "me")
+    owner = _ExpiryTrader()
+    bot = _AdaptedTraderBot(owner)
+    run(bot._on_session_event(SessionEvent(
+        event="ROLL", message="CL1 expires in 2 days — roll to CL2",
+        data={"symbol": "CL1", "next_symbol": "CL2"})))
+    run(bot._on_session_event(SessionEvent(
+        event="EXPIRY", message="CL1 expired",
+        data={"symbol": "CL1", "settlement_price": 70.25,
+              "positions_closed": {"me": -3, "other": 3}})))
+    assert owner.events == ["ROLL", "EXPIRY"]
+    assert owner.expiries == [("CL1", 70.25, -3)]
+    # A raising hook cannot take the bot down.
+    bad = _AdaptedTraderBot(_ExpiryTrader(boom=True))
+    run(bad._on_session_event(SessionEvent(
+        event="EXPIRY", message="x", data={"symbol": "GC1"})))
+
+
+def test_default_on_expiry_is_a_noop():
+    assert _CountingTrader().on_expiry("CL1", 70.0, 1) is None
+
+
+def test_market_instrument_and_mark():
+    from shared.messages import BookSnapshot, SecurityDef
+    from trader.trader import MarketData
+    m = MarketData()
+    assert m.instrument("CL1") is None and m.mark("CL1") == {}
+    m.update_instrument(SecurityDef(
+        id="CL1", name="WTI", asset_type="future", base_price=70.0,
+        color="#fff", instrument={"asset_class": "future", "multiplier": 1000.0}))
+    m.update_book(BookSnapshot(symbol="CL1", bids=[], asks=[], mid_price=70.0,
+                               spread=0.0, instrument_mark={"carry": -0.02}))
+    assert m.instrument("CL1")["multiplier"] == 1000.0
+    assert m.mark("CL1") == {"carry": -0.02}
+    # An equity snapshot leaves no mark behind.
+    m.update_book(BookSnapshot(symbol="AAPL", bids=[], asks=[], mid_price=1.0,
+                               spread=0.0))
+    assert m.mark("AAPL") == {}
+
+
+def test_trader_handshake_protocol_default_is_one():
+    assert trader_config.PROTOCOL == 1
+
+
+def test_level_7_todo_appended_after_level_6():
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parent.parent
+    # the student template keeps the engine under engine/ (make_template_repo)
+    cand = [root / "trader" / "trader.py", root / "engine" / "trader" / "trader.py"]
+    src = next(c for c in cand if c.exists()).read_text()
+    assert "LEVEL 7 TODO: Hedge your equity basket with a future; roll before" in src
+    assert src.index("LEVEL 6 TODO") < src.index("LEVEL 7 TODO")
+
+
 def test_trader_is_abstract_without_on_tick():
     with pytest.raises(TypeError):
         Trader()  # type: ignore[abstract]

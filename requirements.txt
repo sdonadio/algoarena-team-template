@@ -20,10 +20,14 @@ python-pptx>=0.6.23             # lecture deck builder (scripts/build_slides.py)
 # ── GenAI pair programmer ─────────────────────────────────────────────────────
 anthropic>=0.40                 # Claude SDK (Week-0 smoke test + GenAI dev workflow)
 PyYAML>=6.0                     # ta_bot/config.yaml (teacher-only TA bot)
+boto3>=1.34                     # ta_bot Bedrock backend (teacher-only; Converse API.
+                                # Optional/lazy import — the local + mock model paths
+                                # and every test run fine without it)
 
 # ── Strategy / analytics ──────────────────────────────────────────────────────
 numpy>=1.26,<3.0                # vectorised signal computation
 pandas>=2.0,<3.0                # OHLCV data wrangling in advanced strategies
+scikit-learn>=1.4               # Algorithmic Trading week 7 / HW cross-checks (numpy fallback exists)
 
 # ── Testing ───────────────────────────────────────────────────────────────────
 pytest>=7.0,<11.0               # test runner

@@ -24,6 +24,12 @@ EXCHANGE_URL, EXCHANGE_URL_SOURCE = resolve_exchange_url()
 # Team token from registration (hosted deployments; empty for local play).
 ARENA_TOKEN = os.environ.get("ARENA_TOKEN", "")
 
+# Handshake protocol. 1 (default) = exactly the messages every bot has always
+# received. 2 adds the multi-asset data: SecurityDef per symbol (multiplier,
+# tick size, expiry) and BookSnapshot.instrument_mark — read them with
+# market.instrument(symbol) / market.mark(symbol).
+PROTOCOL = int(os.environ.get("ARENA_PROTOCOL", "1"))
+
 STARTING_CASH = 100_000.0         # Starting cash — must match exchange config
 
 # Symbols to trade. The exchange sends a BookSnapshot for every registered

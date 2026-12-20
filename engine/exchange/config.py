@@ -4,6 +4,7 @@ Exchange configuration. Environment variables override all defaults.
 See CLAUDE.md for the full list of supported env vars.
 """
 
+import math
 import os
 
 import shared.roster as roster_shape
@@ -38,6 +39,11 @@ SESSION_AUTOOPEN = os.environ.get("SESSION_AUTOOPEN", "false").lower() in ("true
 # Off by default so the equity-only courses see no change; the Real-Time
 # Intelligent Systems week-5 lab turns it on for both venues and both brokers.
 CRYPTO_ENABLED = os.environ.get("CRYPTO_SECURITIES", "false").lower() in ("true", "1", "yes")
+# List the M9 commodity futures (CL/GC/NG front + second month) at boot, as
+# perpetual months, whatever the week (plugins/instruments/commodities.py).
+# Off by default; a scenario with commodities_enabled lists them anyway.
+COMMODITIES_ENABLED = os.environ.get(
+    "COMMODITIES_SECURITIES", "false").lower() in ("true", "1", "yes")
 FEE_RATE = float(os.environ.get("ARENA_FEE_RATE", "0.001"))
 # Minimum price increment (Reg NMS Rule 612: one penny). The book snaps
 # incoming prices toward the passive side. Ticks are what make queue
@@ -204,6 +210,29 @@ HOUSE_ORDER_QUOTA_PER_TICK = float(
 def is_house_bot(team_id: str | None) -> bool:
     """True when `team_id` is one of the venue-operated bots (env list only)."""
     return bool(team_id) and team_id in HOUSE_TEAM_IDS
+
+
+# Per-symbol position cap for a HOUSE bot (Dec 2026). On Nov 13 the house MM
+# opened the graded block at the student cap (1,000 shares long in nearly
+# every symbol, carried over from earlier blocks and open play), got 6,699
+# POSITION_LIMIT rejects and quoted one side for the hour. House ids
+# (HOUSE_TEAM_IDS, environment only) are therefore exempt from the student
+# cap like they are from liquidation:
+#   0  (default) = no cap for house bots
+#   N  > 0       = a house-only cap of N shares
+#   -1           = the pre-Dec rule: house bots get the student cap
+HOUSE_POSITION_LIMIT_SHARES = int(
+    os.environ.get("HOUSE_POSITION_LIMIT_SHARES", "0"))
+
+# Flatten the house market maker's inventory when a GRADED week is set
+# (set_week N>0: the season clock does it at the pre-open of every block), so
+# every block opens with a flat, two-sided house book. The inventory is closed
+# against the venue at the reference price: no trade, no fee, no market
+# impact, nothing on any student's book. Default false (pre-Dec behaviour).
+# Only house ids whose role is "broker" are flattened (the flow bots keep
+# their books); the teacher command `flatten_house` does the same on demand.
+HOUSE_FLATTEN_AT_WEEK_START = os.environ.get(
+    "HOUSE_FLATTEN_AT_WEEK_START", "false").lower() in ("true", "1", "yes")
 
 # ── Earned leverage & margin tiers (opt-in) ──────────────────────────────────
 # When LEVERAGE_ENABLED, a team's buying power is governed by its EQUITY and a
@@ -619,6 +648,12 @@ SHOCK_OVERSHOOT  = float(os.environ.get("SHOCK_OVERSHOOT", "1.3"))
 # when the week loads: reproducible in the seeded simulator, unknowable live.
 # Only consulted when a week actually schedules flashes.
 FLASH_SEED = os.environ.get("FLASH_SEED", "")
+# Seed for a week file's news tape (the "headlines" spec — exchange/calendar.py
+# expand_headline_series, week 10 finale). Same rules as FLASH_SEED: salted by
+# PORT so every venue prints its own tape; empty = the global RNG at load.
+# On the box it comes from a root-only systemd drop-in, never from a file
+# students can read. Only consulted when a week actually has headlines.
+HEADLINE_SEED = os.environ.get("HEADLINE_SEED", "")
 # A flash is skipped on a symbol whose move over the velocity window plus the
 # flash itself would reach this fraction of VELOCITY_HALT_PCT (circuit
 # breakers on), so a flash can never be the thing that halts a name.
@@ -630,6 +665,14 @@ FLASH_VELOCITY_HEADROOM = float(os.environ.get("FLASH_VELOCITY_HEADROOM", "0.6")
 # below MARGIN_RATE_PER_TICK so borrowing is never free money.
 # 0.000002/tick ≈ 0.7% over a 3600-tick session.
 CASH_INTEREST_PER_TICK = float(os.environ.get("CASH_INTEREST_PER_TICK", "0.000002"))
+# CARRY_NETTING (default true, Dec 2026): per tick a seat earns interest on
+# its POSITIVE cash AND pays the carry it owes (stock-borrow fee on shorts,
+# margin interest on negative cash), the two netted into one cash move.
+# false = the pre-Dec rule: a seat that owes ANY carry in a tick earns no
+# interest at all that tick (a short with idle cash forfeited its interest).
+# Kept reachable for the golden regression runs and as the rollback switch.
+CARRY_NETTING = os.environ.get("CARRY_NETTING", "true").lower() in (
+    "true", "1", "yes")
 
 # ── Message quotas (Level 5 / week 7) ─────────────────────────────────────────
 # Per-team token bucket on order and cancel messages, refilled every tick.
@@ -744,6 +787,144 @@ def grants_starting_shares(symbol: str) -> bool:
     return not (is_future(symbol) or is_crypto(symbol))
 
 
+# ── Multi-asset (docs/MULTI_ASSET_IMPLEMENTATION.md) ─────────────────────────
+# The exchange itself no longer branches on is_future / grants_starting_shares:
+# it asks each symbol's InstrumentSpec (exchange/instruments.py). The globals
+# above stay as the inputs the specs read — FUTURES names extra futures,
+# FUTURES_MARGIN_PER_CONTRACT and FUTURES_SETTLE_TICKS are the flat-margin and
+# settlement defaults — so every existing env var keeps working.
+#
+# Ticks in one trading day on the day clock (expiries, coupons, accrual).
+# Used from M10; defined now so specs can be written against it.
+TICKS_PER_DAY = int(os.environ.get("TICKS_PER_DAY", "240"))
+# Every score, net worth and leaderboard figure is in this currency
+# (exchange/fx_ledger.py). Not an env var: changing it is a redesign.
+BASE_CURRENCY = "USD"
+
+# ── Rates (M10, docs/MULTI_ASSET_IMPLEMENTATION.md §10) ──────────────────────
+# Read live; only consulted while a week has rates_enabled (or bonds are
+# listed), so none of them touches the equity path.
+#
+# The curve's deterministic random walk (exchange/market_state.py): per-tick
+# sd of the level and slope factors in bp, mean reversion per tick, and the
+# clamp on the noise-driven 10Y move (bp per tick).
+CURVE_WALK_BP_PER_TICK = float(os.environ.get("CURVE_WALK_BP_PER_TICK", "0.25"))
+CURVE_SLOPE_BP_PER_TICK = float(os.environ.get("CURVE_SLOPE_BP_PER_TICK", "0.10"))
+CURVE_WALK_REVERSION = float(os.environ.get("CURVE_WALK_REVERSION", "0.002"))
+CURVE_MAX_BP_PER_TICK = float(os.environ.get("CURVE_MAX_BP_PER_TICK", "2.0"))
+# A CURVE_UPDATE SessionEvent every N ticks (and on every curve event).
+CURVE_PUBLISH_TICKS = int(os.environ.get("CURVE_PUBLISH_TICKS", "10"))
+# Ticks a curve event (fed_decision / cpi_print) ramps in over by default.
+CURVE_RAMP_TICKS = int(os.environ.get("CURVE_RAMP_TICKS", "20"))
+# Weight of a bond's own book in its mark (the rest is the curve model).
+# Bonds are evaluated-priced: lower than MID_BLEND_WEIGHT so the curve leads.
+BOND_MID_BLEND_WEIGHT = float(os.environ.get("BOND_MID_BLEND_WEIGHT", "0.5"))
+# dv01_based margin (ZN, swaps): |DV01 $/bp x qty| x this many bp of move.
+DV01_MARGIN_BP = float(os.environ.get("DV01_MARGIN_BP", "100"))
+# Curve-driven financing (§10.6, rates weeks only): borrowed cash pays
+# zero(3M) + MARGIN_SPREAD, short notional pays zero(3M) x BORROW_FEE_FRACTION,
+# idle cash earns zero(3M) - CASH_RATE_SPREAD; all annual, accrued per tick
+# as rate / (252 x TICKS_PER_DAY).
+MARGIN_SPREAD = float(os.environ.get("MARGIN_SPREAD", "0.015"))
+BORROW_FEE_FRACTION = float(os.environ.get("BORROW_FEE_FRACTION", "0.2"))
+CASH_RATE_SPREAD = float(os.environ.get("CASH_RATE_SPREAD", "0.005"))
+
+# ── Credit derivatives (M21, docs/MULTI_ASSET_IMPLEMENTATION.md §21) ─────────
+# Read live; only consulted while a week has credit_derivs_enabled.
+# Ticks between a credit event and its settlement auction (§21.6).
+CDS_AUCTION_DELAY_TICKS = int(os.environ.get("CDS_AUCTION_DELAY_TICKS", "20"))
+# bond_vwap auctions: the final price is clamped to recovery × 100 ± this.
+AUCTION_CAP_PTS = float(os.environ.get("AUCTION_CAP_PTS", "5"))
+# cds_lite margin (§21.8): CS01 scan of max(CDS_SCAN_BP_MIN, CDS_SCAN_FRAC ×
+# spread) bp, plus JTD_MARGIN_FRAC of a net seller's jump-to-default, plus
+# CDS_MIN_PER_CONTRACT per contract.
+CDS_SCAN_BP_MIN = float(os.environ.get("CDS_SCAN_BP_MIN", "25"))
+CDS_SCAN_FRAC = float(os.environ.get("CDS_SCAN_FRAC", "0.5"))
+JTD_MARGIN_FRAC = float(os.environ.get("JTD_MARGIN_FRAC", "0.20"))
+CDS_MIN_PER_CONTRACT = float(os.environ.get("CDS_MIN_PER_CONTRACT", "25"))
+
+# ── ETFs (M22, docs/MULTI_ASSET_IMPLEMENTATION.md §22) ───────────────────────
+# Read live; only consulted while a week has etfs_enabled. A week's "etfs"
+# block (strike_ticks, max_units_per_strike, arb_edge_bp) overrides them.
+# Creations / redemptions strike at the next boundary (tick % N == 0).
+ETF_STRIKE_TICKS = int(os.environ.get("ETF_STRIKE_TICKS", "20"))
+# Creation units per authorized participant per strike (§22.3 rule 2).
+ETF_MAX_UNITS_PER_STRIKE = int(os.environ.get("ETF_MAX_UNITS_PER_STRIKE", "20"))
+# The house AP trades the premium only beyond band + this (bp, §22.4).
+ETF_ARB_EDGE_BP = float(os.environ.get("ETF_ARB_EDGE_BP", "5"))
+# House authorized participants (§22.4). ENVIRONMENT ONLY, like
+# HOUSE_TEAM_IDS: an id is an AP only if it is ALSO a house bot, so neither
+# the roster nor a handshake can make a student an AP (teachers grant
+# student APs with `grant_ap` in firm weeks).
+ETF_HOUSE_AP_IDS: tuple[str, ...] = tuple(
+    t.strip() for t in os.environ.get("ETF_HOUSE_AP_IDS", "house_ap").split(",")
+    if t.strip())
+# House ETF flow bots told of a model-portfolio rebalance (etf_flow) by an
+# owner-only ETF_FLOW event (trader/flow_bots.py:ETFFlowBot).
+ETF_FLOW_BOT_IDS: tuple[str, ...] = tuple(
+    t.strip() for t in os.environ.get("ETF_FLOW_BOT_IDS", "house_etf_flow").split(",")
+    if t.strip())
+# ── Volatility products (M23, docs/MULTI_ASSET_IMPLEMENTATION.md §23) ────────
+# Read live; only consulted while a week has vol_products_enabled. A week's
+# `vol_products` block overrides the first four (exchange/vol_products.py).
+# ν in the VX convexity adjustment e^{−ν²T/2} (§23.2).
+VOL_OF_VOL = float(os.environ.get("VOL_OF_VOL", "0.9"))
+# The VX1 special opening quotation: mean ARENA_VIX over this many ticks (§23.3).
+SOQ_WINDOW_TICKS = int(os.environ.get("SOQ_WINDOW_TICKS", "5"))
+# vix_scan (§23.6): the two crash-plus-spike stress points add +1x / +2x this
+# many decimal vol points; κ of β(T) = e^{−κT} for VX and variance swaps.
+VOV_SCAN_PTS = float(os.environ.get("VOV_SCAN_PTS", "0.10"))
+VIX_MEAN_REVERSION = float(os.environ.get("VIX_MEAN_REVERSION", "6.0"))
+# ── Structured notes (M26, docs/MULTI_ASSET_IMPLEMENTATION.md §26) ───────────
+# Read live; only consulted while a week has structured_enabled.
+# Notes are repriced every N ticks (and on fills and events, §IV.7).
+STRUCT_PRICE_EVERY_TICKS = max(1, int(os.environ.get("STRUCT_PRICE_EVERY_TICKS", "20")))
+# Autocall Monte Carlo paths per note (antithetic pairs = half).
+STRUCT_MC_PATHS = max(2, int(os.environ.get("STRUCT_MC_PATHS", "4000")))
+# Holder marks carry the issuing bank's spread (§26.2): base + stress × max(0,
+# 1 − capital ratio / buffer ratio), in bp.
+NOTE_SPREAD_BASE_BP = float(os.environ.get("NOTE_SPREAD_BASE_BP", "80"))
+NOTE_SPREAD_STRESS_BP = float(os.environ.get("NOTE_SPREAD_STRESS_BP", "400"))
+
+# ── Funding: repo, the corridor, the house MMF (M24, §24) ───────────────────
+# Read live; only consulted while a week has funding_enabled. A week's
+# "funding" block overrides the scenario-level knobs.
+# Repo margining cadence (§24.2 rule 4) — and at every day boundary.
+REPO_MARGIN_TICKS = int(os.environ.get("REPO_MARGIN_TICKS", "20"))
+# The house central bank (§24.3): it keeps the corridor's two standing
+# orders on REPO_GC_ON and borrows against its own (off-venue) Treasury
+# portfolio, so its tickets pledge nothing on the venue. ENVIRONMENT ONLY,
+# and an id counts only if it is ALSO a house bot (HOUSE_TEAM_IDS) — no
+# team can become the backstop (§24.17).
+REPO_HOUSE_CB_IDS: tuple[str, ...] = tuple(
+    t.strip() for t in os.environ.get("REPO_HOUSE_CB_IDS", "house_cb").split(",")
+    if t.strip())
+# The house money-market fund's account (§24.6): its holdings live in this
+# seat (repo lent on REPO_GC_ON, T-bills, CP). Must also be a house bot.
+MMF_HOUSE_ID = os.environ.get("MMF_HOUSE_ID", "house_mmf")
+# MMF subscriptions / redemptions strike at the next boundary (tick % N).
+MMF_STRIKE_TICKS = int(os.environ.get("MMF_STRIKE_TICKS", "20"))
+# The house institutional MMF investors (the run): ids house_mmf_inv_1..N.
+MMF_INVESTOR_PREFIX = os.environ.get("MMF_INVESTOR_PREFIX", "house_mmf_inv_")
+# ── Hybrids (M25, docs/MULTI_ASSET_IMPLEMENTATION.md §25) ────────────────────
+# Read live; only consulted while a week has hybrids_enabled.
+# One TF lattice pricing of every listed convertible (base + vega ± + CS01
+# columns, n = CB_TREE_STEPS) completes every CB_PRICE_EVERY_TICKS ticks,
+# its backward steps spread evenly over those ticks (the §IV.7 load budget);
+# between completions the mark moves with the published delta and gamma.
+CB_PRICE_EVERY_TICKS = int(os.environ.get("CB_PRICE_EVERY_TICKS", "5"))
+CB_TREE_STEPS = int(os.environ.get("CB_TREE_STEPS", "200"))
+# Ticks between an issuer call notice and the forced conversion (§25.4).
+CB_CALL_NOTICE_TICKS = int(os.environ.get("CB_CALL_NOTICE_TICKS", "120"))
+# House hybrid bots (the convert-arb launch hedger and the dealer quoting
+# convertibles / preferreds). ENVIRONMENT ONLY, and only honoured for ids
+# that are also HOUSE_TEAM_IDS (like ETF_HOUSE_AP_IDS).
+HYBRID_HOUSE_IDS: tuple[str, ...] = tuple(
+    t.strip() for t in os.environ.get(
+        "HYBRID_HOUSE_IDS", "house_hybrid_dealer,house_convert_arb").split(",")
+    if t.strip())
+
+
 # ── Starting inventory ────────────────────────────────────────────────────────
 # Each connected participant receives this many shares of every listed symbol
 # when the teacher fires SESSION_OPEN. Set to 0 to start with cash-only.
@@ -795,6 +976,10 @@ _MAKER_REBATE_FROM_ENV = "MAKER_REBATE_RATE" in os.environ
 _last_fee_refresh = 0.0
 
 
+# Float tolerance for the fee-bound checks below (basis points).
+_FEE_BPS_EPS = 1e-6
+
+
 def validate_fee_bps(taker_bps: float, rebate_bps: float) -> tuple[float, float]:
     """Check a proposed schedule against the teacher bounds.
 
@@ -806,13 +991,22 @@ def validate_fee_bps(taker_bps: float, rebate_bps: float) -> tuple[float, float]
         rebate = float(rebate_bps)
     except (TypeError, ValueError):
         raise ValueError("Fees must be numbers, in basis points") from None
-    if not TAKER_MIN_BPS <= taker <= TAKER_MAX_BPS:
+    if not (math.isfinite(taker) and math.isfinite(rebate)):
+        raise ValueError("Fees must be numbers, in basis points")
+    # The roster stores RATES (0.0006) and venue_fees_for() checks them as
+    # rate * 1e4, which is not exact in binary floating point: 0.0006 * 1e4 is
+    # 5.999999999999999, so a legal 6 / 4 bps schedule failed "rebate <=
+    # taker - 2" and the venue silently fell back to the default schedule.
+    # Every bound is compared with a tolerance far below any meaningful fee
+    # (1e-6 bps), so representation noise can never reject a legal schedule.
+    eps = _FEE_BPS_EPS
+    if not TAKER_MIN_BPS - eps <= taker <= TAKER_MAX_BPS + eps:
         raise ValueError(
             f"Taker fee must be between {TAKER_MIN_BPS:g} and "
             f"{TAKER_MAX_BPS:g} bps (you asked for {taker:g})")
-    if rebate < REBATE_MIN_BPS:
+    if rebate < REBATE_MIN_BPS - eps:
         raise ValueError("Maker rebate cannot be negative")
-    if rebate > taker - VENUE_NET_MIN_BPS:
+    if rebate > taker - VENUE_NET_MIN_BPS + eps:
         raise ValueError(
             f"Maker rebate must leave the venue at least "
             f"{VENUE_NET_MIN_BPS:g} bps per trade — with a {taker:g} bps "
@@ -892,3 +1086,230 @@ def refresh_venue_fees(force: bool = False) -> dict:
     if not _MAKER_REBATE_FROM_ENV:
         MAKER_REBATE_RATE = roster["rebate"]
     return {"taker": TAKER_FEE_RATE, "rebate": MAKER_REBATE_RATE}
+
+
+# ── FX and multi-currency (M11, docs/MULTI_ASSET_IMPLEMENTATION.md §11) ───────
+# List the FX spot pairs, crosses, the 3M EURUSD forward and the two EUR
+# instruments (SX5E1, BUND10Y) at boot, whatever the week. Off by default; a
+# scenario with fx_enabled lists them anyway (plugins/instruments/fx_integration.py).
+FX_ENABLED = os.environ.get("FX_SECURITIES", "false").lower() in ("true", "1", "yes")
+# FX_UPDATE SessionEvent cadence (rates, pair marks, triangle gauge), in ticks.
+FX_PUBLISH_TICKS = int(os.environ.get("FX_PUBLISH_TICKS", "10"))
+# Spot settles T + FX_SETTLE_DAYS trading days (2 = T+2) on M10's day clock;
+# in open play (day clock frozen) after FX_SETTLE_DAYS × TICKS_PER_DAY ticks
+# instead (exchange/fx_settlement.py).
+FX_SETTLE_DAYS = int(os.environ.get("FX_SETTLE_DAYS", "2"))
+# Flat continuously-compounded zero rates per currency: the curve fallback a
+# forward / SX5E1 uses for a currency M10's MarketState does not carry
+# (plugins/instruments/fx_integration.py:curves_for).
+FX_FLAT_RATES: dict[str, float] = {
+    "USD": 0.045, "EUR": 0.03, "GBP": 0.0425, "JPY": 0.005,
+    "CHF": 0.01, "AUD": 0.04,
+}
+# UIP-style drift coupling for a central_bank event: a Δz move in a
+# currency's curve adds ±k·Δz (annualised) to the fundamental drift of every
+# spot pair that has it as a leg (§11.3).
+FX_UIP_K = float(os.environ.get("FX_UIP_K", "2.0"))
+# A cross's basis (fx_basis event) is a finite pool of mispriced flow: every
+# lot an aggressor trades AGAINST the dislocation absorbs 1/capacity of what
+# is left (exchange/fx_engine.py). 0 = the basis never decays.
+FX_BASIS_CAPACITY_LOTS = float(os.environ.get("FX_BASIS_CAPACITY_LOTS", "40"))
+# ── M12 derivatives: listed options and swaps ────────────────────────────────
+# docs/MULTI_ASSET_IMPLEMENTATION.md §12. Everything here is inert unless a
+# scenario enables `options_enabled` / `swaps_enabled` (both default OFF).
+#
+# Flat continuously-compounded rate the option and swap pricers use when no
+# M10 curve is live (server.market_state.curves["USD"]); see
+# exchange/options_engine.py:_rate_source.
+OPTIONS_FLAT_RATE = float(os.environ.get("OPTIONS_FLAT_RATE", "0.045"))
+# VOL_UPDATE cadence (ticks) and the variance-risk premium over realized vol
+# that anchors a surface with no scenario `vol` override (§12.1).
+VOL_PUBLISH_TICKS = int(os.environ.get("VOL_PUBLISH_TICKS", "10"))
+VOL_PREMIUM = float(os.environ.get("VOL_PREMIUM", "0.20"))
+# Ticks per year the realized-vol anchor annualises a per-tick σ with
+# (σ_annual = σ_tick × √OPTIONS_TICKS_PER_YEAR). Default: the price engine's
+# own per-second basis, 252 × 6.5 × 3600 — the basis the securities' nominal
+# vols and the price paths are generated on (decided 2026-10-10). A scenario
+# `vol` block overrides the anchor entirely.
+OPTIONS_TICKS_PER_YEAR = float(os.environ.get("OPTIONS_TICKS_PER_YEAR",
+                                              str(252 * 6.5 * 3600)))
+# Reprice the option chain every N ticks (1 = every tick; §12.2 fallback 2).
+OPTION_PRICE_EVERY_TICKS = int(os.environ.get("OPTION_PRICE_EVERY_TICKS", "1"))
+# CRR binomial steps for American single-name options (§D.2: n = 50).
+OPTION_TREE_STEPS = int(os.environ.get("OPTION_TREE_STEPS", "50"))
+# span_lite portfolio margin (§12.4): price scan step (fraction of spot),
+# vol scan (decimal vol), per-contract floor, and the cache lifetime.
+SPAN_PRICE_SCAN_PCT = float(os.environ.get("SPAN_PRICE_SCAN_PCT", "0.05"))
+SPAN_VOL_SCAN_PTS = float(os.environ.get("SPAN_VOL_SCAN_PTS", "0.05"))
+SPAN_MIN_PER_CONTRACT = float(os.environ.get("SPAN_MIN_PER_CONTRACT", "5.0"))
+MARGIN_RECOMPUTE_TICKS = int(os.environ.get("MARGIN_RECOMPUTE_TICKS", "5"))
+# The §C.3 options readiness band (shares of net delta) and the reference
+# broker's delta-hedge band.
+DELTA_BAND = int(os.environ.get("DELTA_BAND", "200"))
+
+# ── M14 world market: regions and sessions ───────────────────────────────────
+# docs/MULTI_ASSET_IMPLEMENTATION.md §14. Everything here is inert unless a
+# scenario enables `regions_enabled` (default OFF): with the flag off no
+# region is ever consulted and the equity path is byte-identical.
+#
+# The region this venue serves. Empty = a global venue (every instrument).
+# A student venue sets it through arena.Exchange.region (or this env var);
+# in a regions week it then lists only that region's instruments plus the
+# 24h FX book (§14.2, exchange/regions.py:RegionEngine.apply_venue_filter).
+VENUE_REGION = os.environ.get("VENUE_REGION", "").strip().upper()
+# REGION_STATUS SessionEvent cadence in ticks while a regions week is open
+# (it also goes out on every phase change). Feeds the WORLD tab and the SDK.
+REGION_PUBLISH_TICKS = int(os.environ.get("REGION_PUBLISH_TICKS", "10"))
+# Added one-way delay (ms) between a venue's region and a team's region
+# (roster `"region"`, default "US"), on top of the latency tier, when the
+# week has BOTH latency_enabled and regions_enabled (§14.2). Same region = 0.
+REGION_LATENCY_MS: dict[tuple[str, str], float] = {
+    ("TOKYO", "US"): 150.0, ("US", "TOKYO"): 150.0,
+    ("TOKYO", "LONDON"): 120.0, ("LONDON", "TOKYO"): 120.0,
+    ("LONDON", "US"): 70.0, ("US", "LONDON"): 70.0,
+}
+# M16 §16.9: the world matrix, symmetric, same stylised scale. A pair is
+# used only while a world week has registered both regions
+# (RegionEngine.added_latency_ms); M14's three pairs keep their values.
+_WORLD_LATENCY_MS: dict[tuple[str, str], float] = {
+    ("TOKYO", "SHANGHAI"): 50, ("TOKYO", "HONGKONG"): 45, ("TOKYO", "MUMBAI"): 120,
+    ("TOKYO", "JOHANNESBURG"): 250, ("TOKYO", "FRANKFURT"): 125,
+    ("TOKYO", "PARIS"): 122, ("TOKYO", "SAOPAULO"): 260,
+    ("SHANGHAI", "HONGKONG"): 30, ("SHANGHAI", "MUMBAI"): 110,
+    ("SHANGHAI", "JOHANNESBURG"): 230, ("SHANGHAI", "FRANKFURT"): 185,
+    ("SHANGHAI", "PARIS"): 185, ("SHANGHAI", "LONDON"): 190,
+    ("SHANGHAI", "SAOPAULO"): 290, ("SHANGHAI", "US"): 200,
+    ("HONGKONG", "MUMBAI"): 90, ("HONGKONG", "JOHANNESBURG"): 220,
+    ("HONGKONG", "FRANKFURT"): 175, ("HONGKONG", "PARIS"): 178,
+    ("HONGKONG", "LONDON"): 180, ("HONGKONG", "SAOPAULO"): 280,
+    ("HONGKONG", "US"): 190,
+    ("MUMBAI", "JOHANNESBURG"): 140, ("MUMBAI", "FRANKFURT"): 105,
+    ("MUMBAI", "PARIS"): 108, ("MUMBAI", "LONDON"): 110,
+    ("MUMBAI", "SAOPAULO"): 300, ("MUMBAI", "US"): 190,
+    ("JOHANNESBURG", "FRANKFURT"): 155, ("JOHANNESBURG", "PARIS"): 152,
+    ("JOHANNESBURG", "LONDON"): 150, ("JOHANNESBURG", "SAOPAULO"): 210,
+    ("JOHANNESBURG", "US"): 200,
+    ("FRANKFURT", "PARIS"): 8, ("FRANKFURT", "LONDON"): 10,
+    ("FRANKFURT", "SAOPAULO"): 190, ("FRANKFURT", "US"): 80,
+    ("PARIS", "LONDON"): 8, ("PARIS", "SAOPAULO"): 185, ("PARIS", "US"): 75,
+    ("LONDON", "SAOPAULO"): 180, ("SAOPAULO", "US"): 110,
+}
+for (_a, _b), _ms in _WORLD_LATENCY_MS.items():
+    REGION_LATENCY_MS.setdefault((_a, _b), float(_ms))
+    REGION_LATENCY_MS.setdefault((_b, _a), float(_ms))
+del _a, _b, _ms
+
+# ── M16 world presets (docs/MULTI_ASSET_IMPLEMENTATION.md §16) ───────────────
+# The preset a week with `world_enabled` uses when its `world` block names
+# none. It never switches anything on by itself, and the default `us` is the
+# identity (registers no region, lists nothing).
+WORLD_PRESET = os.environ.get("WORLD_PRESET", "us").strip().lower() or "us"
+# Length (ticks) of an intraday call auction (Xetra midday, §16.2).
+MIDDAY_AUCTION_TICKS = int(os.environ.get("MIDDAY_AUCTION_TICKS", "2"))
+# Follow-the-sun spillover (decided by the agent, §16.14): in a world week a
+# region_shock also moves the fundamentals of every in-play region that is
+# asleep (closed / pre-open / lunch) by WORLD_SPILLOVER × the drawn move, so
+# the news shows as a gap at their next opens. 0 = M14 behaviour.
+WORLD_SPILLOVER = float(os.environ.get("WORLD_SPILLOVER", "0.5"))
+
+
+def region_of_team(bot_id: str) -> str:
+    """A bot's home region from its roster team (`"region"`, default "US")."""
+    team = team_of(bot_id)
+    if team is None:
+        return "US"
+    raw = (_read_roster().get(team) or {}).get("region")
+    return str(raw).strip().upper() if raw else "US"
+
+
+# ── M15 wire protocols gateway (docs/MULTI_ASSET_IMPLEMENTATION.md §15.11) ────
+# FIX 4.4 order entry over TCP and a binary market-data feed, run as asyncio
+# tasks inside this process (exchange/gateway/). Two switches: WIRE_GATEWAY
+# (this env var, read at boot) decides whether anything BINDS at all; the
+# scenario flag `wire_protocols_enabled` decides whether a bound gateway
+# admits FIX logons this week. Both default OFF: with WIRE_GATEWAY unset no
+# port opens and nothing is encoded.
+def _env_flag(name: str, default: str = "false") -> bool:
+    return os.environ.get(name, default).strip().lower() in ("true", "1", "yes")
+
+
+WIRE_GATEWAY = _env_flag("WIRE_GATEWAY")
+
+# FIX order entry (§15.3–§15.6).
+FIX_BIND = os.environ.get("FIX_BIND", BIND)
+FIX_PORT = int(os.environ.get("FIX_PORT", "9878"))
+FIX_TARGET_COMP_ID = os.environ.get("FIX_TARGET_COMP_ID", "ARENA")
+# TLS for FIX (and the MD TCP/recovery listeners). Required when
+# AUTH_REQUIRED=true unless FIX_ALLOW_PLAINTEXT=true (classroom LAN only).
+FIX_TLS_CERT = os.environ.get("FIX_TLS_CERT", "")
+FIX_TLS_KEY = os.environ.get("FIX_TLS_KEY", "")
+FIX_ALLOW_PLAINTEXT = _env_flag("FIX_ALLOW_PLAINTEXT")
+FIX_HEARTBEAT_MIN = int(os.environ.get("FIX_HEARTBEAT_MIN", "1"))
+FIX_HEARTBEAT_MAX = int(os.environ.get("FIX_HEARTBEAT_MAX", "60"))
+FIX_LOGON_TIMEOUT_SEC = float(os.environ.get("FIX_LOGON_TIMEOUT_SEC", "10"))
+FIX_LOGOUT_GRACE_SEC = float(os.environ.get("FIX_LOGOUT_GRACE_SEC", "2"))
+FIX_SENDING_TIME_TOLERANCE_SEC = float(
+    os.environ.get("FIX_SENDING_TIME_TOLERANCE_SEC", "120"))   # 0 = off
+FIX_MAX_MSG_BYTES = int(os.environ.get("FIX_MAX_MSG_BYTES", "4096"))
+FIX_MAX_BUFFER_BYTES = int(os.environ.get("FIX_MAX_BUFFER_BYTES", "65536"))
+FIX_STORE_MAX = int(os.environ.get("FIX_STORE_MAX", "10000"))
+FIX_ADMIN_MSGS_PER_SEC = int(os.environ.get("FIX_ADMIN_MSGS_PER_SEC", "10"))
+FIX_RESEND_PER_MIN = int(os.environ.get("FIX_RESEND_PER_MIN", "10"))
+FIX_MAX_SESSIONS = int(os.environ.get("FIX_MAX_SESSIONS", "200"))
+FIX_MAX_PENDING_PER_IP = int(os.environ.get("FIX_MAX_PENDING_PER_IP", "4"))
+
+# Binary market data (§15.8–§15.10). TLS for the MD-TCP stream and the
+# recovery port is the FIX_TLS_* pair above (same rule, §15.16).
+MD_BIND = os.environ.get("MD_BIND", BIND)
+MD_MULTICAST_GROUP = os.environ.get("MD_MULTICAST_GROUP", "239.192.15.1")
+MD_MULTICAST_PORT = int(os.environ.get("MD_MULTICAST_PORT", "31001"))
+MD_MULTICAST_TTL = int(os.environ.get("MD_MULTICAST_TTL", "1"))
+MD_MULTICAST_IFACE = os.environ.get("MD_MULTICAST_IFACE", "0.0.0.0")
+MD_TCP_PORT = int(os.environ.get("MD_TCP_PORT", "31002"))
+MD_RECOVERY_PORT = int(os.environ.get("MD_RECOVERY_PORT", "31003"))
+MD_BOOK_DEPTH = max(1, min(32, int(os.environ.get("MD_BOOK_DEPTH", "5"))))
+MD_HEARTBEAT_SEC = float(os.environ.get("MD_HEARTBEAT_SEC", "1.0"))
+MD_DIRECTORY_SEC = float(os.environ.get("MD_DIRECTORY_SEC", "10"))
+MD_MAX_DATAGRAM = int(os.environ.get("MD_MAX_DATAGRAM", "1400"))
+MD_RETRANS_BUFFER = int(os.environ.get("MD_RETRANS_BUFFER", "65536"))
+MD_RETRANS_MAX = int(os.environ.get("MD_RETRANS_MAX", "1000"))
+MD_RECOVERY_PER_SEC = float(os.environ.get("MD_RECOVERY_PER_SEC", "5"))
+MD_TCP_MAX_BUFFER = int(os.environ.get("MD_TCP_MAX_BUFFER", "1048576"))
+# Connection caps for the MD-TCP stream and the recovery port (§15.16):
+# total subscribers, connections per source IP, and seconds a connection
+# may stay silent before its Login (TCP stream) or between requests
+# (recovery port) before it is closed.
+MD_MAX_SUBSCRIBERS = int(os.environ.get("MD_MAX_SUBSCRIBERS", "200"))
+MD_MAX_CONN_PER_IP = int(os.environ.get("MD_MAX_CONN_PER_IP", "32"))
+MD_LOGIN_TIMEOUT_SEC = float(os.environ.get("MD_LOGIN_TIMEOUT_SEC", "10"))
+MD_RECOVERY_IDLE_SEC = float(os.environ.get("MD_RECOVERY_IDLE_SEC", "60"))
+
+# ── M17 firms: incorporation, balance sheets, aggregate limits ───────────────
+# (docs/MULTI_ASSET_IMPLEMENTATION.md §17). Inert unless a scenario turns on
+# `firms_enabled`; every knob below is read only by exchange/firms.py.
+FIRM_NAV0 = float(os.environ.get("FIRM_NAV0", "100"))              # NAV/unit at incorporation
+FIRM_JOURNAL_MAX = int(os.environ.get("FIRM_JOURNAL_MAX", "2000"))  # journal lines kept per firm
+FIRM_ALLOCATIONS_PER_PERIOD = int(os.environ.get("FIRM_ALLOCATIONS_PER_PERIOD", "4"))
+FIRM_RECOMPUTE_TICKS = max(1, int(os.environ.get("FIRM_RECOMPUTE_TICKS", "5")))   # full aggregate recompute
+FIRM_REVALUE_TICKS = max(1, int(os.environ.get("FIRM_REVALUE_TICKS", "5")))       # balance-sheet rebuild
+FIRM_PUBLISH_TICKS = max(1, int(os.environ.get("FIRM_PUBLISH_TICKS", "10")))      # FirmState cadence
+FIRM_RECORD_TICKS = max(1, int(os.environ.get("FIRM_RECORD_TICKS", "60")))        # FirmState on the tape
+FIRM_PERIOD_DAYS = max(1, int(os.environ.get("FIRM_PERIOD_DAYS", "2")))           # scenario default
+# Share of the team's season result that the firm score carries, scaled by
+# firm weeks / scored weeks (§17.6, open question 2 in §D.3: 0.30 proposed).
+# FIRM_SCORE_SHARE is the spec's name for the same knob; either sets it.
+FIRM_SCORE_WEIGHT = float(os.environ.get(
+    "FIRM_SCORE_WEIGHT", os.environ.get("FIRM_SCORE_SHARE", "0.30")))
+# Whether a snapshot over an aggregate LIMIT counts toward breach_frac as well
+# as one under the capital requirement (agent's default: yes — the week_i1
+# lesson is coordinating the desk inside the firm's limits).
+FIRM_BREACH_COUNTS_LIMITS = _env_flag("FIRM_BREACH_COUNTS_LIMITS", "true")
+# M18 (resolves M17's open item): the firm GROSS limit is RELATIVE to equity —
+# gross ≤ FIRM_GROSS_LIMIT_MULT × equity, the scenario's absolute
+# `firms.limits.gross` an optional cap; `firms.limits.gross_limit_mult`
+# overrides per week, 0 turns the relative limit off. Firm weeks only.
+FIRM_GROSS_LIMIT_MULT = float(os.environ.get("FIRM_GROSS_LIMIT_MULT", "4.0"))
+# §III.7: house LP / depositor bots spread their period-close instructions
+# over this many ticks after PERIOD_CLOSE (the burst bound).
+FIRM_INSTRUCTION_SPREAD_TICKS = max(1, int(os.environ.get(
+    "FIRM_INSTRUCTION_SPREAD_TICKS", "5")))

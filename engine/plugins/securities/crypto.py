@@ -27,20 +27,25 @@ from __future__ import annotations
 
 import plugins.securities.defaults as defaults  # noqa: F401  (equities first)
 from plugins import arena
+from plugins.instruments.spec import equity_spec
 
 CRYPTO_SYMBOLS: tuple[str, ...] = ("BTC-USD", "ETH-USD")
 
 # Base prices are the level a venue opens at when data/base_prices.json is
 # absent; `make sync-prices` (with CRYPTO_SECURITIES=true) overwrites them
 # with the live reference. Volatility is annualised, like the equities'.
-arena.register_security(
-    id="BTC-USD", name="Bitcoin / US Dollar", asset_type="crypto",
-    base_price=81000.00, color="#f7931a",
-    price_fn=defaults.make_fundamental("BTC-USD", sigma=1.5), vol=1.5,
+#
+# A coin settles exactly like an equity (cash for coins) but is bought, not
+# issued — no starting grant (no_grant). asset_type stays "crypto" so the
+# dashboard and BookSnapshot.asset_type label are unchanged.
+arena.register_instrument(
+    equity_spec("BTC-USD", "Bitcoin / US Dollar", no_grant=True, tick_size=0.01),
+    defaults.make_fundamental("BTC-USD", sigma=1.5),
+    base_price=81000.00, color="#f7931a", vol=1.5, asset_type="crypto",
 )
 
-arena.register_security(
-    id="ETH-USD", name="Ether / US Dollar", asset_type="crypto",
-    base_price=4000.00, color="#627eea",
-    price_fn=defaults.make_fundamental("ETH-USD", sigma=1.9), vol=1.9,
+arena.register_instrument(
+    equity_spec("ETH-USD", "Ether / US Dollar", no_grant=True, tick_size=0.01),
+    defaults.make_fundamental("ETH-USD", sigma=1.9),
+    base_price=4000.00, color="#627eea", vol=1.9, asset_type="crypto",
 )

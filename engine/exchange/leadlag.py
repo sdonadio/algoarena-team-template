@@ -142,3 +142,29 @@ def from_scenario(scen: Any) -> LeadLag | None:
         return None
     logger.info("lead_lag: %d hidden link(s) active", len(pairs))
     return LeadLag(pairs)
+
+
+def research_hint(week: int = 8) -> dict[str, Any] | None:
+    """The link the "Research desk" upgrade reveals: the first of `week`'s
+    links under this venue's seed, in plain words. None when the week has no
+    links or no seed is configured (a local copy never reveals anything)."""
+    from exchange.scenario import load_week
+    try:
+        spec = load_week(week).lead_lag
+    except (FileNotFoundError, ValueError):
+        return None
+    if not spec:
+        return None
+    seed = _seed(spec)
+    if seed is None:
+        return None
+    pairs = draw_pairs(spec, seed)
+    if not pairs:
+        return None
+    p = pairs[0]
+    same = p.beta > 0
+    return {**p.as_dict(), "week": week,
+            "text": (f"{p.leader} leads {p.follower} by {p.lag} ticks: "
+                     f"{p.follower} moves {'the same way' if same else 'the opposite way'}"
+                     f" as {p.leader} did {p.lag} ticks earlier "
+                     f"(about {abs(p.beta) * 100:.0f}% of the move, on the venue mark)")}

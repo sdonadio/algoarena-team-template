@@ -57,3 +57,21 @@ from arena.exchange import Exchange
 from arena.trader import Trader, as_signal_fn
 
 __all__ = ["Trader", "Broker", "Exchange", "Signal", "as_signal_fn"]
+
+# Wire protocols (M15, docs/WIRE.md): imported on first use, so a bot that
+# never touches FIX or the binary feed pays nothing for it — a plain
+# `import arena` loads exactly what it always did.
+_LAZY = {"FixClient": "arena.fix_client", "ExecReport": "arena.fix_client",
+         "FixLogonError": "arena.fix_client",
+         "MdClient": "arena.md_client",
+         # arena.run(MyTrader(), transport="fix", transport_md="binary")
+         "run": "arena.wire", "WireTraderBot": "arena.wire",
+         # Part III firms (M17): arena.Firm, and the FirmPolicy stub
+         "Firm": "arena.firm", "FirmPolicy": "trader.trader"}
+
+
+def __getattr__(name: str):
+    if name in _LAZY:
+        import importlib
+        return getattr(importlib.import_module(_LAZY[name]), name)
+    raise AttributeError(f"module 'arena' has no attribute {name!r}")

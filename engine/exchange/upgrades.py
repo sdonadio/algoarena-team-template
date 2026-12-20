@@ -80,6 +80,7 @@ PRICE_CALENDAR_FEED  = _price(35_000)
 PRICE_LOCATE_DESK    = _price(35_000)
 PRICE_RISK_SHIELD    = _price(45_000)
 PRICE_ANALYTICS_PRO  = _price(25_000)
+PRICE_RESEARCH_DESK  = _price(40_000)
 
 
 CATALOG: dict[str, dict] = {
@@ -207,6 +208,22 @@ CATALOG: dict[str, dict] = {
         "effect": "live execution-quality panel in the portal",
         "roles": ("trader", "broker"),
     },
+    "research_desk": {
+        "key": "research_desk",
+        "label": "Research desk",
+        "price": PRICE_RESEARCH_DESK,
+        "description": (
+            "Alternative data. Week 8 hides three lead-lag links between "
+            "stocks: when the leader's mark moves, the follower's mark echoes "
+            "a fraction of that move a few ticks later. Buying the research "
+            "desk reveals ONE of the three, right away (leader, follower, lag "
+            "and direction), here and to your connected bots. The other two "
+            "you still have to find yourself in the week-8 history. Worth it "
+            "only if the link earns you more in the week-8 block than it costs."
+        ),
+        "effect": "reveals one of the three hidden week-8 lead-lag links",
+        "roles": ("trader", "broker"),
+    },
 }
 
 # Upgrades that are consumed rather than owned forever. The roster records
@@ -287,6 +304,16 @@ def consume(team: str, key: str) -> bool:
         return _save_roster(roster)
 
 
+def _effect_for(key: str, item: dict, owned_it: bool) -> str:
+    """The shop line; an owned research desk shows the link it revealed."""
+    if key == "research_desk" and owned_it:
+        from exchange.leadlag import research_hint
+        hint = research_hint()
+        if hint:
+            return "revealed: " + hint["text"]
+    return item["effect"]
+
+
 def shop_listing(team: str, purchase_window: bool) -> list[dict]:
     """The shop as the portal should render it, with ownership + availability."""
     have = owned(team)
@@ -298,7 +325,7 @@ def shop_listing(team: str, purchase_window: bool) -> list[dict]:
             "label": item["label"],
             "price": item["price"],
             "description": item["description"],
-            "effect": item["effect"],
+            "effect": _effect_for(key, item, bool(have.get(key))),
             "roles": list(item["roles"]),
             "owned": bool(have.get(key)),
             "spent": state == "used",

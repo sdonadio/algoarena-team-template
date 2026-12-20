@@ -35,6 +35,7 @@ still cannot flip a negative score positive (the multiplier floors at 0).
 
 from __future__ import annotations
 
+import math
 import os
 import statistics
 from typing import Any, Iterable, Sequence
@@ -194,18 +195,103 @@ def pad_to_block_open(
     return out
 
 
+def exclude_purchases_enabled(env: "dict[str, str] | None" = None) -> bool:
+    """SEASON_EXCLUDE_PURCHASES (default ON since Dec 2026).
+
+    Shop purchases are capital allocation, not trading: with the flag on, the
+    standings (live SEASON tab and scripts/season_leaderboard.py) add every
+    purchase back to the buyer's equity path from the purchase tick to the
+    end of that graded block (neutralize_purchases). false = the pre-Dec
+    standings, where a purchase scored as a trading loss.
+    """
+    src = os.environ if env is None else env
+    raw = (src.get("SEASON_EXCLUDE_PURCHASES", "true") or "true").lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _block_bounds(ticks: Iterable[int], gap: int) -> list[tuple[int, int]]:
+    """(first, last) tick of each run of ticks no more than `gap` apart."""
+    out: list[tuple[int, int]] = []
+    for t in sorted(set(ticks)):
+        if out and t - out[-1][1] <= gap:
+            out[-1] = (out[-1][0], t)
+        else:
+            out.append((t, t))
+    return out
+
+
+def neutralize_purchases(
+    equity_history: dict[str, list[Any]],
+    purchases: Sequence[dict] | None,
+    gap_ticks: int | None = None,
+) -> dict[str, list[Any]]:
+    """`equity_history` with every shop purchase added back to the buyer.
+
+    A purchase record (server `purchase_ledger`, season file "purchases") is
+    {"tick": T, "split": {bot: amount, ...}, ...}. For each bot in the split,
+    `amount` is added to every snapshot strictly after T up to the end of the
+    graded block T falls in (blocks = runs of snapshot ticks no more than
+    `gap_ticks` apart, from the union of every bot's ticks). The bot must
+    have a snapshot at or before T in that block; a purchase made before a
+    block's first snapshot (pre-open) or between blocks (open play) changes
+    nothing, because the block already opens at the post-purchase balance.
+    Later blocks are untouched: each block is scored from its own first
+    snapshot, and the money really is spent. This is the same treatment
+    scripts/season_leaderboard.py `neutralize_rebases` gives a mid-block share
+    grant. Returns the SAME object when no purchase applies.
+    """
+    if not purchases:
+        return equity_history
+    if gap_ticks is None:
+        gap_ticks = BLOCK_GAP_SNAPSHOTS * _SNAPSHOT_TICKS
+    bounds = _block_bounds(
+        (int(t) for h in equity_history.values() for t, _ in (h or [])),
+        int(gap_ticks))
+    shifts: dict[str, list[tuple[int, int, float]]] = {}
+    for rec in purchases:
+        try:
+            tick = int(rec.get("tick"))
+            split = {str(b): float(a)
+                     for b, a in dict(rec.get("split") or {}).items()}
+        except (TypeError, ValueError, AttributeError):
+            continue
+        blk = next(((lo, hi) for lo, hi in bounds if lo <= tick <= hi), None)
+        if blk is None:
+            continue
+        for bot, amount in split.items():
+            hist = equity_history.get(bot) or []
+            if not any(blk[0] <= int(t) <= tick for t, _ in hist):
+                continue
+            shifts.setdefault(bot, []).append((tick, blk[1], amount))
+    if not shifts:
+        return equity_history
+    out = dict(equity_history)
+    for bot, moves in shifts.items():
+        path = []
+        for t, v in equity_history.get(bot) or []:
+            add = sum(a for tick, hi, a in moves if tick < int(t) <= hi)
+            path.append([int(t), float(v) + add] if add else [t, v])
+        out[bot] = path
+    return out
+
+
 def build_season_block(
     equity_history: dict[str, list[Any]],
     portfolios: dict[str, Any],
     scenario: Any,
     curve_points: int = 120,
+    purchases: Sequence[dict] | None = None,
 ) -> dict[str, Any]:
     """Assemble the optional `season` section of a Leaderboard message.
 
     equity_history: team_id → [(tick, net_worth), ...]
+    purchases: the venue's shop ledger; when given (the server passes it
+    under SEASON_EXCLUDE_PURCHASES) each purchase is added back to the
+    buyer's path (neutralize_purchases). None = the path as recorded.
     """
     standings = []
     curves: dict[str, list[list[float]]] = {}
+    equity_history = neutralize_purchases(equity_history, purchases)
 
     # Late joiners are scored as flat from the block open (see pad_to_block_open).
     padded = pad_to_block_open(equity_history)
@@ -255,3 +341,168 @@ def build_season_block(
         "standings": standings,
         "curves": curves,
     }
+
+
+# ---------------------------------------------------------------------------
+# Firm score (Part III, M17 §17.6) — only in weeks where firms_enabled is on
+# ---------------------------------------------------------------------------
+
+def score_firm(history: Sequence[Sequence[float]],
+               requirement_breaches: int,
+               penalty: float | None = None) -> dict[str, float]:
+    """Metrics for one firm from its (tick, equity, aum, nav_per_unit) path.
+
+    The risk-adjusted figure is score_equity() on the NAV PER UNIT path, which
+    is flow-adjusted (units are issued / redeemed at NAV), so subscriptions,
+    teacher capital and allocations never show up as returns.
+
+        aum_growth  = clamp(log(aum_last / aum_first), -1, 1)   (-1 if either <= 0)
+        breach_frac = requirement_breaches / max(1, len(history))
+    """
+    nav = [float(h[3]) for h in history]
+    m = score_equity(nav, penalty)
+    if history:
+        aum0, aum1 = float(history[0][2]), float(history[-1][2])
+    else:
+        aum0 = aum1 = 0.0
+    aum_growth = (max(-1.0, min(1.0, math.log(aum1 / aum0)))
+                  if aum0 > 0 and aum1 > 0 else -1.0)
+    breach_frac = requirement_breaches / max(1, len(history))
+    return {**m, "aum_growth": aum_growth, "breach_frac": breach_frac}
+
+
+def scoring_history(history: Sequence[Sequence[float]],
+                    state: dict[str, Any]) -> list[tuple]:
+    """The NAV/unit path a firm is scored on.
+
+    A firm type may publish its own scoring path in `state["pc"]["score_nav"]`
+    (M20 private capital, §20.4): [tick, desmoothed NAV/unit, model NAV/unit]
+    per snapshot. The firm is then scored on the DESMOOTHED path and its final
+    point is the MODEL value (as if exited at fair value at the close), so
+    appraisal smoothing changes what the LPs see, not the score. Without it
+    the history is returned unchanged.
+    """
+    # M27 §27.2: a pension publishes its funded-ratio return index the same
+    # way, at the top level of its state (no other firm type has the key).
+    path = (((state or {}).get("pc") or {}).get("score_nav")
+            or (state or {}).get("score_nav") or [])
+    if not path or not history:
+        return list(history)
+    by_tick = {int(p[0]): (float(p[1]), float(p[2])) for p in path}
+    out = [(h[0], h[1], h[2], by_tick[int(h[0])][0] if int(h[0]) in by_tick else h[3])
+           for h in history]
+    last = out[-1]
+    if int(last[0]) in by_tick:
+        out[-1] = (last[0], last[1], last[2], by_tick[int(last[0])][1])
+    return out
+
+
+def _zscores(values: list[float]) -> list[float]:
+    """(x - mean) / pstdev within one group; 0 when < 2 values or std = 0."""
+    if len(values) < 2:
+        return [0.0] * len(values)
+    mu = sum(values) / len(values)
+    sd = statistics.pstdev(values)
+    if sd <= 0:
+        return [0.0] * len(values)
+    return [(v - mu) / sd for v in values]
+
+
+def build_firm_block(firm_history: dict[str, Sequence[Sequence[float]]],
+                     firms: dict[str, Any], score_cfg: dict[str, float],
+                     weeks: Sequence[int] = ()) -> dict[str, Any]:
+    """`season.firms`: standings per firm TYPE (a bank is ranked against banks).
+
+        z_x        = (x - mean_type(x)) / std_type(x)   (0 if < 2 firms or std = 0)
+        firm_score = ra_weight · z(risk_adjusted) + aum_weight · z(aum_growth)
+                     - breach_penalty · breach_frac
+
+    defaults ra_weight 0.7, aum_weight 0.3, breach_penalty 1.0. A defaulted
+    or resolved firm ranks last in its type (and earns 0 pts). `firms` maps
+    firm_id → Firm (or its to_dict()); `weeks` lists the scored firm weeks
+    (for the φ blend). `pts` is the firm's percentile within its type, 0–100.
+    """
+    ra_w = float(score_cfg.get("ra_weight", 0.7))
+    aum_w = float(score_cfg.get("aum_weight", 0.3))
+    pen = float(score_cfg.get("breach_penalty", 1.0))
+    rows: list[dict[str, Any]] = []
+    for fid, hist in firm_history.items():
+        if not hist:
+            continue
+        f = firms.get(fid)
+        if isinstance(f, dict):
+            get = f.get
+        else:
+            def get(k: str, d: Any = None, _f: Any = f) -> Any:
+                return getattr(_f, k, d)
+        state = get("state", {}) or {}
+        hist = scoring_history(hist, state)
+        m = score_firm(hist, int(state.get("breach_snapshots", 0) or 0))
+        rows.append({
+            "firm_id": fid,
+            "type": get("type", "prop") or "prop",
+            "owners": list(get("owner_team_ids", []) or []),
+            "status": get("status", "active") or "active",
+            "equity": round(float(hist[-1][1]), 2),
+            "aum": round(float(hist[-1][2]), 2),
+            "nav_per_unit": round(float(hist[-1][3]), 6),
+            "cumulative_return": round(m["cumulative_return"], 6),
+            "risk_adjusted": round(m["risk_adjusted"], 6),
+            "max_drawdown": round(m["max_drawdown"], 6),
+            "aum_growth": round(m["aum_growth"], 6),
+            "breach_frac": round(m["breach_frac"], 6),
+            "snapshots": m["snapshots"],
+        })
+    by_type: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        by_type.setdefault(row["type"], []).append(row)
+    for group in by_type.values():
+        z_ra = _zscores([r["risk_adjusted"] for r in group])
+        z_aum = _zscores([r["aum_growth"] for r in group])
+        for r, a, b in zip(group, z_ra, z_aum):
+            r["firm_score"] = round(ra_w * a + aum_w * b - pen * r["breach_frac"], 6)
+        group.sort(key=lambda r: (r["status"] in ("defaulted", "resolution"),
+                                  -r["firm_score"]))
+        n = len(group)
+        for i, r in enumerate(group, 1):
+            r["rank"] = i
+            r["pts"] = round(percentile_pts(i, n), 4)
+            if r["status"] in ("defaulted", "resolution"):
+                r["pts"] = 0.0
+    standings = sorted(rows, key=lambda r: (r["type"], r["rank"]))
+    return {"standings": standings,
+            "weights": {"ra_weight": ra_w, "aum_weight": aum_w,
+                        "breach_penalty": pen},
+            "share": float(score_cfg.get("share", 0.30)),
+            "weeks": sorted(int(w) for w in weeks)}
+
+
+def count_blocks(equity_history: dict[str, list[Any]]) -> int:
+    """Number of graded blocks in a season's equity history (the block
+    detection pad_to_block_open uses) — the φ blend's scored-week count."""
+    ticks = sorted({int(t) for hist in equity_history.values()
+                    for t, _ in (hist or [])})
+    if not ticks:
+        return 0
+    gap = BLOCK_GAP_SNAPSHOTS * _SNAPSHOT_TICKS
+    return 1 + sum(1 for a, b in zip(ticks, ticks[1:]) if b - a > gap)
+
+
+def firm_share(share: float, firm_weeks: int, scored_weeks: int) -> float:
+    """φ = share × firm_weeks / scored_weeks (0 with no firm weeks), in [0, 1]."""
+    if firm_weeks <= 0 or scored_weeks <= 0:
+        return 0.0
+    return max(0.0, min(1.0, float(share) * min(firm_weeks, scored_weeks)
+                        / scored_weeks))
+
+
+def percentile_pts(rank: int, n: int) -> float:
+    """A rank's percentile in a table of n (0–100; a table of one = 100)."""
+    if n <= 1:
+        return 100.0
+    return 100.0 * (n - rank) / (n - 1)
+
+
+def blend_season(role_pts: float, firm_pts: float, phi: float) -> float:
+    """season = (1 − φ) · role_pts + φ · firm_pts (§17.6)."""
+    return (1.0 - phi) * role_pts + phi * firm_pts

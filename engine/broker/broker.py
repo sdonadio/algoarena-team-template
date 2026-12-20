@@ -45,16 +45,20 @@ import websockets
 import websockets.exceptions
 
 import broker.config as config
+import broker.feeds as feeds
+import broker.rates_quoting as rates_quoting
 from shared.exchange_url import connect_line_once
 from shared.messages import (
     BookSnapshot,
     CancelOrder,
     ErrorMsg,
+    ExerciseNotice,
     Handshake,
     Leaderboard,
     OrderAck,
     PlaceOrder,
     PortfolioUpdate,
+    SecurityDef,
     SessionEvent,
     TradeExecution,
     parse_message,
@@ -91,6 +95,76 @@ class BrokerState:
     # what the requote decision is made against.
     last_quote_prices: dict[str, float] = field(default_factory=dict)
     last_quote_time:   dict[str, float] = field(default_factory=dict)
+    # Multi-asset (protocol 2): spec dicts from SecurityDef and the last
+    # BookSnapshot.instrument_mark per symbol. Empty for an equity desk.
+    instruments:       dict[str, dict]  = field(default_factory=dict)
+    instrument_marks:  dict[str, dict]  = field(default_factory=dict)
+    # FX (M11): the venue's rates (FX_UPDATE) and our exposure per currency
+    # in USD (PortfolioUpdate.fx_exposure, protocol 2).
+    fx_rates:          dict[str, float] = field(default_factory=dict)
+    fx_exposure:       dict[str, float] = field(default_factory=dict)
+
+    # Rates (M10, protocol 2): the desk's DV01 from PortfolioUpdate ($/bp)
+    # and the last CURVE_UPDATE payload per currency.
+    dv01:              float            = 0.0
+    cs01:              float            = 0.0    # M21 (PortfolioUpdate.cs01)
+    curves:            dict[str, dict]  = field(default_factory=dict)
+
+    # M12: PortfolioUpdate.greeks — underlying → {delta, gamma, vega, theta}
+    # (delta in shares, including the shares we hold).
+    greeks:            dict[str, dict]  = field(default_factory=dict)
+
+    # M14 world market: symbol → region and region → session phase, from
+    # BookSnapshot.region / region_phase (protocol 2) and REGION_STATUS.
+    # Empty outside a regions week, where every symbol is always quotable.
+    symbol_region:     dict[str, str]   = field(default_factory=dict)
+    region_phase:      dict[str, str]   = field(default_factory=dict)
+    # M16 world weeks: the last WORLD_STATUS payload (convertibility windows,
+    # the EM regions with a settlement lag). Empty otherwise.
+    world:             dict[str, Any]   = field(default_factory=dict)
+
+    def region_closed(self, symbol: str) -> bool:
+        """True while `symbol`'s region is shut (the venue would reject
+        MARKET_CLOSED). Pre-open / pre-close still take our limit quotes.
+        M16: a lunch break counts as shut (the venue rejects new orders)."""
+        region = self.symbol_region.get(symbol)
+        return bool(region) and self.region_phase.get(region) in ("closed", "break")
+
+    def controlled_ccy_shut(self, symbol: str) -> bool:
+        """M16: True for a spot pair that sells a controlled currency on one
+        side while that currency's window is shut — we do not quote it."""
+        conv = (self.world.get("convertibility") or {})
+        if not conv or not self.is_fx(symbol):
+            return False
+        spec = self.instruments.get(symbol) or {}
+        params = spec.get("params") or {}
+        if params.get("pair_kind", "spot") != "spot":
+            return False
+        legs = (params.get("base_ccy") or symbol[:3], params.get("quote_ccy") or symbol[3:6])
+        return any(c in conv and not conv[c].get("open") for c in legs)
+
+    def is_em(self, symbol: str) -> bool:
+        """M16: an instrument of an emerging-market region (settlement lag or
+        a controlled currency)."""
+        if not self.world:
+            return False
+        if symbol in (self.world.get("lagged") or {}):
+            return True
+        spec = self.instruments.get(symbol) or {}
+        ccys = {spec.get("currency")} | set(
+            ((spec.get("params") or {}).get(k) for k in ("base_ccy", "quote_ccy")))
+        return bool(ccys & set(self.world.get("convertibility") or {}))
+
+    def curve(self, currency: str = "USD") -> Any:
+        """The venue's last published curve as a ZeroCurve, or None."""
+        raw = self.curves.get(currency)
+        if not raw:
+            return None
+        try:
+            from plugins.curves.rates import ZeroCurve
+            return ZeroCurve.from_dict(raw)
+        except Exception:
+            return None
 
     def __post_init__(self) -> None:
         for sym in config.EQUITY_SYMBOLS:
@@ -108,6 +182,135 @@ class BrokerState:
     # Level 1 (implemented): fixed dollar spread
     # ------------------------------------------------------------------
 
+    # ------------------------------------------------------------------
+    # Contract terms (M9): equities are 1-for-1 on the penny grid
+    # ------------------------------------------------------------------
+
+    def contract_terms(self, symbol: str) -> tuple[float, float] | None:
+        """(multiplier, tick) for a non-equity symbol, None for an equity.
+
+        From the venue's SecurityDef when we have one (protocol 2), else the
+        commodity fallback table in broker/feeds.py.
+        """
+        spec = self.instruments.get(symbol)
+        if spec and spec.get("asset_class") not in (None, "equity"):
+            return (float(spec.get("multiplier") or 1.0),
+                    float(spec.get("tick_size") or 0.01))
+        if feeds.is_fx_pair(symbol):                 # M11 fallback terms
+            return (feeds.FX_LOT, feeds.FX_PIPS[symbol])
+        return feeds.contract_terms(symbol)
+
+    # ------------------------------------------------------------------
+    # FX (M11): pips and base-currency exposure
+    # ------------------------------------------------------------------
+
+    def is_fx(self, symbol: str) -> bool:
+        """True for an FX pair or forward (SecurityDef, else the pip table)."""
+        spec = self.instruments.get(symbol)
+        if spec:
+            return spec.get("asset_class") == "fx"
+        return feeds.is_fx_pair(symbol)
+
+    def fx_skew(self, symbol: str, tick: float) -> float:
+        """Price shift against our exposure in the pair's BASE currency.
+
+        Long EUR (through any pair or EUR asset) → quote EURUSD lower so the
+        reducing side fills first. Exposure is PortfolioUpdate.fx_exposure
+        (USD value per currency); without it (protocol 1) the pair's own
+        position is used. ±FX_MAX_SKEW_PIPS pips at ±FX_SKEW_FULL_USD.
+        """
+        spec = self.instruments.get(symbol) or {}
+        base_ccy = (spec.get("params") or {}).get("base_ccy") or symbol[:3]
+        if self.fx_exposure:
+            exposure = float(self.fx_exposure.get(base_ccy, 0.0))
+        else:
+            terms = self.contract_terms(symbol) or (feeds.FX_LOT, tick)
+            quote_ccy = (spec.get("params") or {}).get("quote_ccy") or symbol[3:6]
+            rate = 1.0 if quote_ccy == "USD" else float(
+                self.fx_rates.get(quote_ccy) or 0.0)
+            mark = self.exchange_prices.get(symbol) or 0.0
+            exposure = self.positions.get(symbol, 0) * terms[0] * mark * rate
+        full = max(1.0, config.FX_SKEW_FULL_USD)
+        frac = max(-1.0, min(1.0, exposure / full))
+        return -frac * config.FX_MAX_SKEW_PIPS * tick
+    # Listed options (M12 §12.7): quoted in vol
+    # ------------------------------------------------------------------
+
+    def is_option(self, symbol: str) -> bool:
+        spec = self.instruments.get(symbol)
+        return bool(spec and spec.get("asset_class") == "option")
+
+    def option_quote(self, symbol: str) -> tuple[float, float] | None:
+        """(bid, ask) per share from vol: iv_mark ∓ OPTION_HALF_SPREAD_VOL_PTS.
+
+        The venue publishes the contract's T and iv_mark (instrument_mark);
+        S is the underlying's venue mark. Priced with
+        plugins.instruments.options.price (CRR American / BSM European); a
+        desk without the pricer falls back to mark ∓ vega × half-spread.
+        """
+        spec = self.instruments.get(symbol) or {}
+        mark = self.instrument_marks.get(symbol) or {}
+        venue = self.exchange_prices.get(symbol) or mark.get("mark")
+        if not spec or not mark or not venue:
+            return None
+        half_pts = config.OPTION_HALF_SPREAD_VOL_PTS
+        sigma = float(mark.get("iv_mark") or 0.0)
+        S = self.exchange_prices.get(spec.get("underlying") or "")
+        T = float(mark.get("T") or 0.0)
+        try:
+            from plugins.instruments import options as opt
+            from plugins.instruments.spec import InstrumentSpec
+            if not (S and sigma > 0 and T > 0):
+                raise ValueError("inputs missing")
+            ispec = InstrumentSpec.from_dict(dict(spec))
+            lo = max(0.01, sigma - half_pts / 100.0)
+            bid = opt.price(ispec, S, lo, T, config.OPTION_RATE)
+            ask = opt.price(ispec, S, sigma + half_pts / 100.0, T, config.OPTION_RATE)
+        except Exception:
+            vega = abs(float(mark.get("vega") or 0.0))
+            bid, ask = venue - vega * half_pts, venue + vega * half_pts
+        tick = float(spec.get("tick_size") or 0.01)
+        bid = max(tick, bid)
+        if ask - bid < 2 * tick:
+            mid = (ask + bid) / 2
+            bid, ask = max(tick, mid - tick), mid + tick
+        return bid, ask
+
+    def option_skew(self, symbol: str, half: float) -> float:
+        """Shift against the book's net delta on the underlying (§12.7).
+
+        Long delta → cheapen calls and richen puts (both sell delta), scaled
+        by |net Δ| / DELTA_BAND and capped at one half-spread.
+        """
+        spec = self.instruments.get(symbol) or {}
+        g = self.greeks.get(spec.get("underlying") or "") or {}
+        net = float(g.get("delta") or 0.0)
+        cdelta = float((self.instrument_marks.get(symbol) or {}).get("delta") or 0.0)
+        band = max(1, config.DELTA_BAND)
+        frac = max(-1.0, min(1.0, net / band))
+        sign = 1.0 if cdelta >= 0 else -1.0
+        return -sign * frac * half
+
+    def tick_spread(self, symbol: str, tick: float) -> float:
+        """Spread in whole ticks for a non-equity spec (§9.3):
+        max(2, round(spread_bps × mark / 1e4 / tick)) × tick."""
+        mark = self.exchange_prices.get(symbol) or 0.0
+        ticks = (round(config.FUTURES_SPREAD_BPS * mark / 10_000.0 / tick)
+                 if mark > 0 else 0)
+        return max(2, ticks) * tick
+
+    def inventory_notional(self, symbol: str) -> float:
+        """Signed $ exposure of our position: position × multiplier × mark.
+
+        The inventory measure a Level-4 skew should use: a contract is not a
+        share (one CL contract is 1,000 barrels). Equities: multiplier 1.
+        """
+        terms = self.contract_terms(symbol)
+        mult = terms[0] if terms else 1.0
+        mark = (self.exchange_prices.get(symbol)
+                or self.yahoo_prices.get(symbol) or 0.0)
+        return self.positions.get(symbol, 0) * mult * mark
+
     def compute_spread(self, symbol: str) -> float:
         """Return the dollar spread to post around the mid price.
 
@@ -118,7 +321,24 @@ class BrokerState:
         desk quotes a 1.4%-wide market in a large cap. Left uncapped it also
         made the cheap names the noisiest instruments in the game — the touch
         jumped by most of a spread whenever the best quote was taken.
+
+        Non-equity specs (M9 futures) quote in whole TICKS instead — see
+        tick_spread. FX pairs (M11) quote FX_SPREAD_PIPS pips.
         """
+        terms = self.contract_terms(symbol)
+        em = config.EM_SPREAD_MULT if self.is_em(symbol) else 1.0   # M16
+        if terms is not None and self.is_fx(symbol):
+            return max(1.0, config.FX_SPREAD_PIPS) * terms[1] * em
+        if em != 1.0:
+            if terms is not None:
+                return self.tick_spread(symbol, terms[1]) * em
+            spread = config.BASE_SPREAD
+            price = self.exchange_prices.get(symbol) or self.yahoo_prices.get(symbol)
+            if price and price > 0:
+                spread = min(spread, price * config.MAX_SPREAD_BPS / 10_000.0)
+            return max(spread, config.MIN_SPREAD_ABS) * em
+        if terms is not None:
+            return self.tick_spread(symbol, terms[1])
         spread = config.BASE_SPREAD
         price = self.exchange_prices.get(symbol) or self.yahoo_prices.get(symbol)
         if price and price > 0:
@@ -192,6 +412,9 @@ class BrokerBot:
         self.state = BrokerState()
         # The quoting universe: seeded from config, grown by new listings.
         self._quote_symbols: list[str] = list(config.EQUITY_SYMBOLS)
+        # What the Yahoo thread polls (arena symbols; broker/feeds.py maps
+        # each to its yfinance ticker). Grows when a commodity month lists.
+        self._poll_symbols: list[str] = list(config.EQUITY_SYMBOLS)
         self.exchange_url = exchange_url or config.EXCHANGE_URL
         self._ws: Any = None
         self._session_open = False
@@ -203,6 +426,11 @@ class BrokerBot:
         self._msg_window_start = 0.0
         self._msgs_this_second = 0.0
         self._rotate = 0
+        # Wire protocol for the Handshake (BROKER_PROTOCOL; the arena SDK
+        # raises it to 3 for a desk with firm hooks).
+        self.protocol: int = config.PROTOCOL
+        # M16: symbols whose region entered a lunch break — quotes to pull.
+        self._pull: set[str] = set()
 
     # ------------------------------------------------------------------
     # Exchange connection
@@ -220,7 +448,7 @@ class BrokerBot:
             logger.info("%s", line)
         self._ws = await websockets.connect(self.exchange_url)
         hs = Handshake(team_id=config.TEAM_ID, role="broker", level=1,
-                       token=config.ARENA_TOKEN)
+                       token=config.ARENA_TOKEN, protocol=self.protocol)
         await self._ws.send(hs.model_dump_json())
         logger.info("Connected to %s as %s (broker)", self.exchange_url, config.TEAM_ID)
 
@@ -254,9 +482,49 @@ class BrokerBot:
                     self.state.exchange_prices[msg.symbol] = ref
                     self.state.price_history.setdefault(
                         msg.symbol, deque(maxlen=100)).append(ref)
+                if msg.instrument_mark:
+                    self.state.instrument_marks[msg.symbol] = dict(
+                        msg.instrument_mark)
+                if getattr(msg, "region", ""):                 # M14
+                    self.state.symbol_region[msg.symbol] = msg.region
+                    if msg.region_phase:
+                        self.state.region_phase[msg.region] = msg.region_phase
+                # Commodity months (M9) are quoted too — but not ARENA10,
+                # which stays the brokers' own hedge, exactly as before.
+                if (getattr(msg, "asset_type", "") == "future"
+                        and feeds.is_commodity_future(msg.symbol)
+                        and msg.symbol not in self._quote_symbols):
+                    self._add_quote_symbol(msg.symbol)
+                # Bonds and ZN (M10): quoted in yield (broker/rates_quoting.py).
+                if (feeds.is_rates(msg.symbol)
+                        or getattr(msg, "asset_type", "") == "bond") \
+                        and msg.symbol not in self._quote_symbols:
+                    self._add_quote_symbol(msg.symbol)
+                # MBS pools and ABS tranches (M13) are quoted in price.
+                if (getattr(msg, "asset_type", "") in ("mbs", "abs")
+                        and msg.symbol not in self._quote_symbols):
+                    self._add_quote_symbol(msg.symbol)
+                # Convertibles and preferreds (M25) are quoted in price.
+                if (getattr(msg, "asset_type", "") in ("convertible", "preferred")
+                        and msg.symbol not in self._quote_symbols):
+                    self._add_quote_symbol(msg.symbol)
+                # CDS and the index (M21) are quoted in spread.
+                if (getattr(msg, "asset_type", "") in ("cds", "cds_index")
+                        and msg.symbol not in self._quote_symbols):
+                    self._add_quote_symbol(msg.symbol)
+                # FX pairs and forwards (M11) are quoted in pips.
+                if (getattr(msg, "asset_type", "") == "fx"
+                        and msg.symbol not in self._quote_symbols):
+                    self._add_quote_symbol(msg.symbol)
                 # New listings (IPOs) join the quoting universe the moment
                 # the venue snapshots them — a market maker's job is to make
                 # the first market in a new name. Futures are not equities.
+                # Listed options (M12) are quoted in vol once their terms
+                # (SecurityDef, protocol 2) are known.
+                if (getattr(msg, "asset_type", "") == "option"
+                        and msg.symbol not in self._quote_symbols
+                        and msg.symbol in self.state.instruments):
+                    self._add_option_symbol(msg.symbol)
                 if (getattr(msg, "asset_type", "equity") == "equity"
                         and msg.symbol not in self._quote_symbols):
                     self._quote_symbols.append(msg.symbol)
@@ -265,18 +533,108 @@ class BrokerBot:
                         "sell_id": None, "sell_qty": 0,
                         "buy_ids": [], "sell_ids": [],
                     })
+            elif isinstance(msg, SecurityDef):
+                if msg.instrument:
+                    self.state.instruments[msg.id] = dict(msg.instrument)
             elif isinstance(msg, OrderAck):
                 self._on_order_ack(msg)
             elif isinstance(msg, TradeExecution):
                 self._on_trade(msg)
             elif isinstance(msg, PortfolioUpdate):
                 self._on_portfolio(msg)
+                if getattr(self, "_rehedge_pending", False):    # M27 §27.5
+                    self._rehedge_pending = False
+                    await self._rehedge_after_exercise()
+            elif isinstance(msg, ExerciseNotice):               # M25 / M27 (protocol 4)
+                await self._on_exercise_notice(msg)
             elif isinstance(msg, SessionEvent):
                 await self._on_session_event(msg)
             elif isinstance(msg, Leaderboard):
                 self._on_leaderboard(msg)
             elif isinstance(msg, ErrorMsg):
                 logger.warning("Exchange error [%s]: %s", msg.code, msg.message)
+            else:
+                await self._on_other_message(msg)
+
+    async def _on_other_message(self, msg: Any) -> None:
+        """Hook for message types this desk does not handle (the arena SDK
+        routes the Part III firm messages here). Default: ignore."""
+
+    async def _on_exercise_notice(self, msg: ExerciseNotice) -> None:
+        """An exercise or assignment changed the desk's stock (M27 §27.5:
+        an assignment can land on any tick in an early-exercise week, not only
+        at expiry). The PortfolioUpdate that follows carries the new position
+        and greeks; re-hedge on it (§27.5 consequence 6)."""
+        if msg.kind in ("exercised", "assigned", "converted"):
+            logger.info("Exercise notice: %s %d %s (deliveries %s)", msg.kind,
+                        msg.quantity, msg.symbol, msg.deliveries)
+            self._rehedge_pending = True
+
+    async def _rehedge_after_exercise(self) -> list[tuple[str, str, int]]:
+        """Bring net delta back inside DELTA_BAND right after an exercise or
+        assignment (when BROKER_DELTA_HEDGE is on). Returns the orders sent."""
+        if not config.BROKER_DELTA_HEDGE or not self.state.greeks:
+            return []
+        try:
+            return await self.hedge_delta()
+        except Exception:
+            logger.exception("re-hedge after exercise failed")
+            return []
+
+    def _add_quote_symbol(self, symbol: str) -> None:
+        """Join a newly listed commodity month to the quoting universe and
+        start polling the spot feed it is derived from."""
+        self._quote_symbols.append(symbol)
+        self.state.resting_orders.setdefault(symbol, {
+            "buy_id": None, "buy_qty": 0, "sell_id": None, "sell_qty": 0,
+            "buy_ids": [], "sell_ids": []})
+        spot = feeds.poll_symbol(symbol)
+        if spot and spot not in self._poll_symbols:
+            self._poll_symbols.append(spot)
+        if feeds.is_rates(symbol) or self.state.instruments.get(
+                symbol, {}).get("asset_class") == "bond":
+            # The curve's anchors (M10): the CBOE yield indices.
+            for key in feeds.CURVE_FEEDS:
+                if key not in self._poll_symbols:
+                    self._poll_symbols.append(key)
+            spot = "curve"
+        logger.info("Quoting new listing %s (feed %s)", symbol, spot)
+
+    def _add_option_symbol(self, symbol: str) -> None:
+        """A listed option joins the quoting universe (no feed to poll)."""
+        self._quote_symbols.append(symbol)
+        self.state.resting_orders.setdefault(symbol, {
+            "buy_id": None, "buy_qty": 0, "sell_id": None, "sell_qty": 0,
+            "buy_ids": [], "sell_ids": []})
+        logger.info("Quoting option %s", symbol)
+
+    def on_region_status(self, data: dict) -> None:
+        """REGION_STATUS (M14): learn the region map and phases. A region
+        that just closed expired our day orders there — forget them, so the
+        next open re-quotes instead of believing they still rest."""
+        self.state.symbol_region.update(
+            {str(k): str(v) for k, v in (data.get("symbols") or {}).items()})
+        for region, row in (data.get("regions") or {}).items():
+            self.state.region_phase[str(region)] = str(row.get("phase", ""))
+        for region, move in (data.get("changed") or {}).items():
+            if (move or {}).get("to") == "closed":
+                for sym, r in self.state.symbol_region.items():
+                    if r == region:
+                        self._forget_quotes(sym)
+            elif (move or {}).get("to") == "break":
+                # M16: a lunch break keeps resting orders — pull ours (the
+                # requote loop cancels them), requote at the reopen.
+                for sym, r in self.state.symbol_region.items():
+                    if r == region:
+                        self._pull.add(sym)
+
+    def _forget_quotes(self, symbol: str) -> None:
+        """The venue pulled our orders on `symbol` (expiry / roll)."""
+        resting = self.state.resting_orders.get(symbol)
+        if resting is not None:
+            resting.update({"buy_id": None, "buy_qty": 0, "sell_id": None,
+                            "sell_qty": 0, "buy_ids": [], "sell_ids": []})
+        self.state.last_quote_prices.pop(symbol, None)
 
     def _on_order_ack(self, msg: OrderAck) -> None:
         """Record the server-assigned order_id for our resting quote."""
@@ -340,8 +698,31 @@ class BrokerBot:
         self.state.cash          = msg.cash
         self.state.positions     = dict(msg.positions)
         self.state.spread_income = msg.realized_pnl
+        self.state.dv01          = getattr(msg, "dv01", 0.0)   # M10 (protocol 2)
+        self.state.cs01          = getattr(msg, "cs01", 0.0)   # M21 (protocol 2)
+        self.state.fx_exposure   = dict(msg.fx_exposure or {})
+        self.state.greeks        = dict(getattr(msg, "greeks", None) or {})
 
     async def _on_session_event(self, msg: SessionEvent) -> None:
+        if msg.event == "FX_UPDATE":
+            # M11: the venue's FX rates, every FX_PUBLISH_TICKS (quiet).
+            self.state.fx_rates = dict((msg.data or {}).get("rates") or {})
+            return
+        if msg.event == "REGION_STATUS":
+            # M14: every REGION_PUBLISH_TICKS and on each open/close (quiet).
+            self.on_region_status(msg.data or {})
+            return
+        if msg.event == "WORLD_STATUS":
+            # M16: convertibility windows and the EM names (quiet).
+            self.state.world = dict(msg.data or {})
+            return
+        if msg.event == "CONVERTIBILITY":
+            d = msg.data or {}
+            if d.get("currency"):
+                conv = dict(self.state.world.get("convertibility") or {})
+                conv[str(d["currency"])] = dict(d)
+                self.state.world = {**self.state.world, "convertibility": conv}
+            return
         if msg.event == "SESSION_PREOPEN":
             # Quote into the opening auction: orders rest without matching,
             # and the cross needs a book to clear against.
@@ -358,6 +739,28 @@ class BrokerBot:
             logger.warning("Market halt: %s", msg.message)
         elif msg.event in ("TRADING_RESUMED", "MARKET_RESUMED"):
             logger.info("Trading resumed: %s", msg.message)
+        elif msg.event in ("EXPIRY", "DELISTED"):
+            self._forget_quotes(str(msg.data.get("symbol", "")))
+            if self.state.is_option(str(msg.data.get("symbol", ""))):
+                # An expired option never relists under the same name.
+                sym = str(msg.data.get("symbol", ""))
+                if sym in self._quote_symbols:
+                    self._quote_symbols.remove(sym)
+            logger.info("Session event: %s — %s", msg.event, msg.message)
+        elif msg.event == "CURVE_UPDATE":
+            # M10: the venue's curve (every CURVE_PUBLISH_TICKS and on moves).
+            ccy = str((msg.data or {}).get("currency", "USD"))
+            self.state.curves[ccy] = dict(msg.data or {})
+            logger.debug("Curve %s: %s", ccy, (msg.data or {}).get("zeros"))
+        elif msg.event == "LISTING":
+            # A roll renames <root>2 → <root>1: the venue cancelled our
+            # quotes on both, and the instrument terms changed.
+            for sym in msg.data.get("symbols") or []:
+                self._forget_quotes(sym)
+                spec = (msg.data.get("instruments") or {}).get(sym)
+                if spec:
+                    self.state.instruments[sym] = dict(spec)
+            logger.info("Session event: %s — %s", msg.event, msg.message)
         else:
             logger.info("Session event: %s — %s", msg.event, msg.message)
 
@@ -398,6 +801,8 @@ class BrokerBot:
         symbol on every venue independently — pure injected noise that no
         strategy could read and that pulled venues apart.)
         """
+        if feeds.is_commodity_future(symbol):
+            return self.future_centre(symbol)
         venue = self.state.exchange_prices.get(symbol)
         yahoo = self.state.yahoo_prices.get(symbol)
         if not venue:
@@ -408,6 +813,21 @@ class BrokerBot:
         halflife = max(config.REFERENCE_HALFLIFE, config.REQUOTE_INTERVAL_SEC)
         alpha = 1.0 - 0.5 ** (config.REQUOTE_INTERVAL_SEC / halflife)
         return venue + alpha * (yahoo - venue)
+
+    def future_centre(self, symbol: str) -> float | None:
+        """Centre for a commodity month (§9.3): the venue mark, or — when
+        the venue has not marked it — S × (1 + c × τ) from our spot feed,
+        with carry and days-to-expiry from the last instrument_mark."""
+        venue = self.state.exchange_prices.get(symbol)
+        if venue:
+            return venue
+        spot = self.state.yahoo_prices.get(feeds.poll_symbol(symbol) or "")
+        if not spot:
+            return None
+        mark = self.state.instrument_marks.get(symbol) or {}
+        carry = float(mark.get("carry", 0.0))
+        days = float(mark.get("days_to_expiry", 0.0))
+        return spot * (1.0 + carry * days / 252.0)
 
     @staticmethod
     def requote_threshold(centre: float) -> float:
@@ -441,7 +861,13 @@ class BrokerBot:
         resting = self.state.resting_orders.get(symbol, {})
         if not resting.get("buy_qty") or not resting.get("sell_qty"):
             return True                        # a side was filled or pulled
-        if abs(centre - last) >= self.requote_threshold(centre):
+        threshold = self.requote_threshold(centre)
+        terms = self.state.contract_terms(symbol)
+        if terms is not None and self.state.is_fx(symbol):
+            # M11: an FX pair moves in pips — a one-cent floor is 100 pips,
+            # and 5 bp is wider than the quote: requote on a half-spread.
+            threshold = max(terms[1], config.FX_SPREAD_PIPS * terms[1] / 2.0)
+        if abs(centre - last) >= threshold:
             return True                        # the market moved
         age = time.time() - self.state.last_quote_time.get(symbol, 0.0)
         return age >= config.QUOTE_MAX_AGE_SEC  # backstop: never rest forever
@@ -486,15 +912,87 @@ class BrokerBot:
         parts — widening on volatility (Level 3), skewing on inventory
         (Level 4) — are the student's job; see compute_spread / compute_skew.
         """
+        if symbol in self._pull:                  # M16: a lunch break began
+            self._pull.discard(symbol)
+            await self.cancel_quotes(symbol)
+            return
+        if getattr(self, "credit_only", False) and not rates_quoting.is_cds(
+                self.state, symbol):              # M21: a credit-only dealer
+            return
+        if getattr(self, "vol_only", False) and not rates_quoting.is_vol_product(
+                self.state, symbol):              # M23: a vol-only dealer
+            return
+        if getattr(self, "hybrid_only", False) and not rates_quoting.is_hybrid(
+                self.state, symbol):              # M25: a hybrids-only dealer
+            return
+        if self.state.region_closed(symbol):      # M14: its region is shut
+            return
+        if self.state.controlled_ccy_shut(symbol):   # M16: outside the window
+            return
         centre = self.quote_centre(symbol)
         if not centre:
             return
         if not self.needs_requote(symbol, centre):
             return
+        if self.state.is_option(symbol):          # M12: quoted in vol
+            await self._quote_option(symbol)
+            return
 
         spread = self.state.compute_spread(symbol)
         skew   = self.state.compute_skew(symbol)
         half   = spread / 2
+        terms = self.state.contract_terms(symbol)
+        if terms is not None:
+            if rates_quoting.is_securitized(self.state, symbol):
+                # M13: price quote, 8 ticks wide, leaned by eff. duration.
+                quote = rates_quoting.mbs_prices(self.state, symbol, centre)
+                if quote is not None:
+                    bid, ask = quote
+                    await self._quote_contract(
+                        symbol, (bid + ask) / 2, (ask - bid) / 2, 0.0,
+                        terms[1], size=config.MBS_QUOTE_SIZE, track=centre)
+                return
+            if rates_quoting.is_vol_product(self.state, symbol):
+                # M23: VX in index points, variance swaps in vol points,
+                # skewed by the desk's net vega.
+                quote = rates_quoting.vol_product_prices(self.state, symbol, centre)
+                if quote is not None:
+                    bid, ask = quote
+                    await self._quote_contract(
+                        symbol, (bid + ask) / 2, (ask - bid) / 2, 0.0,
+                        terms[1], size=config.VOL_QUOTE_SIZE, track=centre)
+                return
+            if rates_quoting.is_hybrid(self.state, symbol):
+                # M25: price around the model, skewed by delta-adjusted inventory.
+                quote = rates_quoting.hybrid_prices(self.state, symbol, centre)
+                if quote is not None:
+                    bid, ask = quote
+                    await self._quote_contract(
+                        symbol, (bid + ask) / 2, (ask - bid) / 2, 0.0,
+                        terms[1], size=config.HYBRID_QUOTE_SIZE, track=centre)
+                return
+            if rates_quoting.is_cds(self.state, symbol):
+                # M21: quote in spread, skewed by the desk's CS01.
+                quote = rates_quoting.cds_prices(self.state, symbol, centre)
+                if quote is not None:
+                    bid, ask = quote
+                    await self._quote_contract(
+                        symbol, (bid + ask) / 2, (ask - bid) / 2, 0.0,
+                        terms[1], size=config.CDS_QUOTE_SIZE, track=centre)
+                return
+            if rates_quoting.is_bond(self.state, symbol):
+                # M10: quote in yield, skewed by the desk's DV01.
+                quote = rates_quoting.bond_prices(self.state, symbol, centre)
+                if quote is not None:
+                    bid, ask = quote
+                    await self._quote_contract(
+                        symbol, (bid + ask) / 2, (ask - bid) / 2, 0.0,
+                        terms[1], size=config.BOND_QUOTE_SIZE, track=centre)
+                    return
+            if self.state.is_fx(symbol):       # M11: skew against base-ccy exposure
+                skew += self.state.fx_skew(symbol, terms[1])
+            await self._quote_contract(symbol, centre, half, skew, terms[1])
+            return
         # Quote on the penny grid: the venue snaps anyway (buys down, sells
         # up), so snapping here keeps our tracked quote equal to the resting
         # one — otherwise every requote decision compares different prices.
@@ -515,22 +1013,25 @@ class BrokerBot:
         # levels per side, each one half-spread further out and bigger than
         # the last (the touch is small and tight; depth is cheap and wide).
         half_step = max(half, 0.01)
-        total_size = 0
+        total_bid = total_ask = 0
         for lvl in range(config.QUOTE_LEVELS):
-            size = config.QUOTE_SIZE * (lvl + 1)
+            bid_size, ask_size = self.level_sizes(symbol, lvl)
             lvl_bid = math.floor((bid_price - lvl * half_step) * 100) / 100
             lvl_ask = math.ceil((ask_price + lvl * half_step) * 100) / 100
             if lvl_bid <= 0:
                 continue
-            await self._send(PlaceOrder(
-                team_id=config.TEAM_ID, symbol=symbol, side="buy",
-                order_type="limit", price=lvl_bid, quantity=size,
-            ))
-            await self._send(PlaceOrder(
-                team_id=config.TEAM_ID, symbol=symbol, side="sell",
-                order_type="limit", price=lvl_ask, quantity=size,
-            ))
-            total_size += size
+            if bid_size > 0:
+                await self._send(PlaceOrder(
+                    team_id=config.TEAM_ID, symbol=symbol, side="buy",
+                    order_type="limit", price=lvl_bid, quantity=bid_size,
+                ))
+            if ask_size > 0:
+                await self._send(PlaceOrder(
+                    team_id=config.TEAM_ID, symbol=symbol, side="sell",
+                    order_type="limit", price=lvl_ask, quantity=ask_size,
+                ))
+            total_bid += max(bid_size, 0)
+            total_ask += max(ask_size, 0)
 
         # Track the quote optimistically: the OrderAck fills in the ids we need
         # for cancelling, but the requote decision must not wait for a round
@@ -538,13 +1039,117 @@ class BrokerBot:
         resting = self.state.resting_orders.setdefault(
             symbol, {"buy_id": None, "buy_qty": 0, "sell_id": None,
                      "sell_qty": 0, "buy_ids": [], "sell_ids": []})
-        resting["buy_qty"] = total_size
-        resting["sell_qty"] = total_size
+        resting["buy_qty"] = total_bid
+        resting["sell_qty"] = total_ask
         self.state.last_quote_prices[symbol] = centre
         self.state.last_quote_time[symbol] = time.time()
         src = "venue+yahoo" if self.state.yahoo_prices.get(symbol) else "venue"
         logger.info("Quoted %s bid=%.4f ask=%.4f centre=%.4f [%s]",
                     symbol, bid_price, ask_price, centre, src)
+
+    async def _quote_contract(self, symbol: str, centre: float, half: float,
+                              skew: float, tick: float, size: int | None = None,
+                              track: float | None = None,
+                              size_step: int | None = None) -> None:
+        """quote_symbol for a non-equity spec: the ladder on ITS tick grid,
+        sized in contracts (FUTURES_QUOTE_SIZE per level step, or `size`).
+        `track` is the centre the requote decision compares against (the
+        venue mark), when the quote itself is centred elsewhere (a skew)."""
+        # Decimals the grid needs: 0.01 → 2, 0.001 → 3, and a 1/32 (0.03125)
+        # bond tick → 5 (log10 alone would round 32nds to cents).
+        digits = len(f"{tick:.10f}".rstrip("0").split(".")[1])
+
+        def down(px: float) -> float:
+            return round(math.floor(px / tick + 1e-9) * tick, digits)
+
+        def up(px: float) -> float:
+            return round(math.ceil(px / tick - 1e-9) * tick, digits)
+
+        bid_price, ask_price = down(centre - half + skew), up(centre + half + skew)
+        if bid_price <= 0 or ask_price <= bid_price:
+            return
+        await self.cancel_quotes(symbol)
+        if not self._session_open:
+            return
+        step = max(half, tick)
+        total = 0
+        unit = size if size else config.FUTURES_QUOTE_SIZE
+        for lvl in range(config.QUOTE_LEVELS):
+            size = (size_step or unit) * (lvl + 1)
+            lvl_bid, lvl_ask = down(bid_price - lvl * step), up(ask_price + lvl * step)
+            if lvl_bid <= 0:
+                continue
+            await self._send(PlaceOrder(
+                team_id=config.TEAM_ID, symbol=symbol, side="buy",
+                order_type="limit", price=lvl_bid, quantity=size))
+            await self._send(PlaceOrder(
+                team_id=config.TEAM_ID, symbol=symbol, side="sell",
+                order_type="limit", price=lvl_ask, quantity=size))
+            total += size
+        resting = self.state.resting_orders.setdefault(
+            symbol, {"buy_id": None, "buy_qty": 0, "sell_id": None,
+                     "sell_qty": 0, "buy_ids": [], "sell_ids": []})
+        resting["buy_qty"] = total
+        resting["sell_qty"] = total
+        self.state.last_quote_prices[symbol] = centre if track is None else track
+        self.state.last_quote_time[symbol] = time.time()
+        logger.info("Quoted %s bid=%.4f ask=%.4f centre=%.4f [contract]",
+                    symbol, bid_price, ask_price, centre)
+
+    async def _quote_option(self, symbol: str) -> None:
+        """Ladder an option around its vol quote, skewed by net delta."""
+        quote = self.state.option_quote(symbol)
+        if quote is None:
+            return
+        bid, ask = quote
+        half = (ask - bid) / 2.0
+        centre = (ask + bid) / 2.0
+        skew = self.state.option_skew(symbol, half)
+        tick = float((self.state.instruments.get(symbol) or {}).get("tick_size") or 0.01)
+        await self._quote_contract(symbol, centre, half, skew, tick,
+                                   size_step=config.OPTION_QUOTE_SIZE)
+        # Requote decisions compare against the venue mark (quote_centre).
+        venue = self.quote_centre(symbol)
+        if venue and symbol in self.state.last_quote_prices:
+            self.state.last_quote_prices[symbol] = venue
+
+    async def hedge_delta(self) -> list[tuple[str, str, int]]:
+        """Bring |net delta| per underlying inside DELTA_BAND (§12.7).
+
+        Reads PortfolioUpdate.greeks (delta in shares, shares included) and
+        sends one IOC in the underlying at the touch-side venue mark ± 1%
+        for the excess back to zero. Returns the orders sent (tests).
+        """
+        sent: list[tuple[str, str, int]] = []
+        band = max(0, config.DELTA_BAND)
+        for und, g in list(self.state.greeks.items()):
+            net = float(g.get("delta") or 0.0)
+            if abs(net) <= band:
+                continue
+            qty = int(round(abs(net)))
+            if qty < 1:
+                continue
+            ref = self.state.exchange_prices.get(und)
+            if not ref:
+                continue
+            side = "sell" if net > 0 else "buy"
+            px = ref * (0.99 if side == "sell" else 1.01)
+            px = math.floor(px * 100) / 100 if side == "sell" else math.ceil(px * 100) / 100
+            await self._send(PlaceOrder(
+                team_id=config.TEAM_ID, symbol=und, side=side, order_type="ioc",
+                price=px, quantity=qty))
+            sent.append((und, side, qty))
+            logger.info("Delta hedge %s %s %d (net delta %+.0f, band %d)",
+                        side, und, qty, net, band)
+        return sent
+
+    def level_sizes(self, symbol: str, lvl: int) -> tuple[int, int]:
+        """(bid size, ask size) for ladder level `lvl` (0 = the touch).
+
+        Level 1: QUOTE_SIZE x (lvl + 1) on both sides.
+        """
+        size = config.QUOTE_SIZE * (lvl + 1)
+        return size, size
 
     async def cancel_quotes(self, symbol: str) -> None:
         """Cancel the resting bid and ask for one symbol."""
@@ -597,6 +1202,11 @@ class BrokerBot:
             await asyncio.sleep(config.REQUOTE_INTERVAL_SEC)
             if not self._session_open:
                 continue
+            if config.BROKER_DELTA_HEDGE and self.state.greeks:
+                try:
+                    await self.hedge_delta()          # M12 §12.7
+                except Exception:
+                    logger.exception("hedge_delta failed")
             # Stagger the INITIAL book: open at most QUOTE_BURST_SYMBOLS
             # not-yet-quoted symbols per pass, or a fresh connect fires the
             # full ladder for every symbol in one tick and eats the venue's
@@ -649,7 +1259,7 @@ class BrokerBot:
         self._loop = asyncio.get_event_loop()
         t = threading.Thread(
             target=self._yahoo_poll_loop,
-            args=(config.EQUITY_SYMBOLS,),
+            args=(self._poll_symbols,),
             daemon=True,
             name="yahoo-feed",
         )
@@ -668,9 +1278,12 @@ class BrokerBot:
             return
 
         while True:
-            for sym in symbols:
+            # A live list: a commodity listing appends its spot series.
+            for sym in list(symbols):
+                feed = feeds.feed_for(sym) or feeds.Feed(sym)
                 try:
-                    price = float(yf.Ticker(sym).fast_info.last_price)
+                    price = feed.transform(
+                        float(yf.Ticker(feed.yf_ticker).fast_info.last_price))
                     if price > 0:
                         # Reference only. price_history holds the VENUE mark at
                         # requote cadence, which is the series a volatility
@@ -781,7 +1394,7 @@ def _print_startup() -> None:
 # Run
 # ---------------------------------------------------------------------------
 
-async def _run_all_venues() -> None:
+async def _run_all_venues(bot_cls: type | None = None) -> None:
     """Run one BrokerBot per exchange in EXCHANGE_URLS (or the single default).
 
     Quoting the same symbols on every venue is what keeps fragmented markets
@@ -791,12 +1404,13 @@ async def _run_all_venues() -> None:
     intraday walk) while keeping per-venue execution state (resting orders,
     positions) separate.
     """
+    bot_cls = bot_cls or BrokerBot
     urls = [u.strip() for u in config.EXCHANGE_URLS if u.strip()]
     if len(urls) <= 1:
-        await BrokerBot(urls[0] if urls else None).run()
+        await bot_cls(urls[0] if urls else None).run()
         return
     logging.getLogger(__name__).info("Multi-venue mode: quoting on %d exchanges", len(urls))
-    bots = [BrokerBot(url) for url in urls]
+    bots = [bot_cls(url) for url in urls]
     # One shared pricing brain, N execution gateways: the EXTERNAL reference is
     # shared (there is only one Apple), while each venue's own mark and quote
     # state stay local — a venue's price is its own, and the desk quotes each

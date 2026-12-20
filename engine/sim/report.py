@@ -66,6 +66,7 @@ def render(
     _coherence(console, s)
     _attribution(console, arena, s, lead, post)
     _rejects(console, s)
+    _by_region(console, s)          # M14: regions weeks only
     return s
 
 
@@ -387,3 +388,62 @@ def _rejects(console: Console, s: dict) -> None:
         console.print("[yellow]  bot exceptions:[/yellow]")
         for team, errs in broken:
             console.print(f"    {team}: {errs[0]}")
+
+
+def _by_region(console: Console, s: dict) -> None:
+    """Per-region volume (M14 §14.6) — only in a regions week."""
+    rows = s.get("by_region")
+    if not rows:
+        return
+    t = Table(title="Volume by region", title_justify="left",
+              header_style="bold")
+    for col in ("region", "fills", "units", "notional (USD)", "symbols"):
+        t.add_column(col, justify="left" if col in ("region", "symbols")
+                     else "right")
+    for region, row in rows.items():
+        syms = row.get("symbols") or []
+        t.add_row(region, f"{row['fills']:,}", f"{row['units']:,}",
+                  _money(row["notional_usd"]),
+                  ", ".join(syms[:6]) + (f" +{len(syms) - 6}" if len(syms) > 6 else ""))
+    console.print()
+    console.print(t)
+    held = s.get("region_held") or {}
+    if held:
+        console.print("  held back by the sim while the region was not taking "
+                      "them: " + ", ".join(f"{k} {v:,}" for k, v in sorted(held.items())))
+
+
+def render_firms(block: dict, console: Console, *, peaks: dict | None = None,
+                 limits: dict | None = None, rejects: dict | None = None,
+                 firms: dict | None = None) -> None:
+    """The FIRMS table (M17 §17.11): one row per firm from `season.firms`
+    (exchange/scoring.build_firm_block) — equity, NAV/unit return,
+    risk-adjusted, AUM growth, breaches, firm score — plus peak limit usage
+    and FIRM_LIMIT rejections when the simulator measured them."""
+    rows = block.get("standings") or []
+    if not rows:
+        console.print("  no firm history (no scored snapshot in a firm week)")
+        return
+    peaks, limits, rejects, firms = (peaks or {}, limits or {}, rejects or {},
+                                     firms or {})
+    t = Table(title="Firms (ranked within type)", title_justify="left",
+              header_style="bold")
+    cols = ["firm", "type", "seats", "equity", "NAV/unit ret", "risk-adj",
+            "AUM growth", "breach frac", "firm score", "rank"]
+    cols += [f"peak {k} / limit" for k in sorted(limits)] + ["FIRM_LIMIT"]
+    for c in cols:
+        t.add_column(c, justify="left" if c in ("firm", "type") else "right")
+    for r in rows:
+        fid = r["firm_id"]
+        seats = (firms.get(fid) or {}).get("seats") or []
+        n_rej = sum(rejects.get(b, 0) for b in seats)
+        cells = [fid, r["type"], str(len(seats)), _money(r["equity"]),
+                 _pct(r["cumulative_return"]), f"{r['risk_adjusted']:+.3f}",
+                 f"{r['aum_growth']:+.3f}", f"{r['breach_frac']:.2f}",
+                 f"{r['firm_score']:+.3f}", str(r["rank"])]
+        for k in sorted(limits):
+            used = (peaks.get(fid) or {}).get(k, 0.0)
+            cells.append(f"{used:,.0f} / {limits[k]:,.0f}")
+        cells.append(f"{n_rej:,}")
+        t.add_row(*cells)
+    console.print(t)

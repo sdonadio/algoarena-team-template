@@ -1,6 +1,6 @@
 {
   "week": 9,
-  "label": "ARENA-10 futures \u2014 margin, basis, and scarce borrow",
+  "label": "ARENA-10 futures and machine learning \u2014 margin, basis, scarce borrow, a learnable signal",
   "flags": {
     "shorts_allowed": true,
     "post_only_allowed": true,
@@ -47,5 +47,37 @@
         0.1
       ]
     }
-  ]
+  ],
+  "ml_alpha": {
+    "tell_rate": 0.05,
+    "tell_sizes": [
+      1,
+      8
+    ],
+    "fidelity": 0.85,
+    "delay": 3,
+    "program_ticks": 5,
+    "program_qty": [
+      12,
+      20
+    ],
+    "collar_bps": 25,
+    "program_drift_bps": 90,
+    "unwind_rate": 0.5,
+    "unwind_qty": [
+      9,
+      14
+    ],
+    "universe": [
+      "AAPL",
+      "MSFT",
+      "NVDA",
+      "TSLA",
+      "AMZN",
+      "GOOGL",
+      "META",
+      "NFLX",
+      "AMD"
+    ]
+  }
 }

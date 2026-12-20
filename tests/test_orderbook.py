@@ -688,3 +688,84 @@ class TestQueuePosition:
         ids = [o.order_id for o in ob.orders_at("buy", 100.0)]
         assert ids == [a.order_id, b.order_id]
         assert ob.orders_at("sell", 100.0) == []
+
+
+# ---------------------------------------------------------------------------
+# Auction edge cases (the last three uncovered lines of orderbook.py)
+# ---------------------------------------------------------------------------
+
+class TestAuctionEdges:
+    def test_candidate_price_with_no_crossing_volume_is_skipped(self):
+        book = OrderBook("X")
+        book.auction_mode = True
+        book.place_order("b1", "buy", 101.0, 5)
+        book.place_order("b2", "buy", 99.0, 5)      # 99: no supply at or below
+        book.place_order("s1", "sell", 100.0, 5)
+        pv = book.auction_preview()
+        assert pv["volume"] == 5
+        assert pv["price"] in (100.0, 101.0)
+
+    def test_crossed_book_of_empty_orders_has_no_auction(self):
+        """Defensive: a crossed touch whose orders have nothing left."""
+        book = OrderBook("X")
+        book.auction_mode = True
+        bid, _ = book.place_order("b1", "buy", 101.0, 5)
+        ask, _ = book.place_order("s1", "sell", 100.0, 5)
+        bid.remaining = 0
+        ask.remaining = 0
+        assert book.auction_preview() is None
+
+    def test_self_match_with_no_other_bid_is_skipped(self):
+        book = OrderBook("X")
+        book.auction_mode = True
+        book.place_order("same", "buy", 101.0, 5)
+        book.place_order("same", "sell", 100.0, 5)
+        assert book.auction_execute() == []          # never prints a self-match
+        assert book.open_quantity("same", "buy", lambda t: t) == 5
+
+    def test_self_match_swaps_to_the_next_eligible_bid(self):
+        book = OrderBook("X")
+        book.auction_mode = True
+        book.place_order("a", "buy", 102.0, 5)       # first in priority, same as ask
+        book.place_order("b", "buy", 102.0, 5)
+        book.place_order("a", "sell", 100.0, 5)
+        trades = book.auction_execute()
+        assert [(t.buyer_id, t.seller_id, t.quantity) for t in trades] == [("b", "a", 5)]
+        assert book.open_quantity("a", "buy", lambda t: t) == 5
+
+
+# ---------------------------------------------------------------------------
+# M15 §15.2: trades name the two orders that met; place_order(order_id=…)
+# ---------------------------------------------------------------------------
+
+class TestTradeOrderIds:
+    def test_continuous_match_names_both_orders(self, ob):
+        rest, _ = place_sell(ob, "maker", 100.0, 5)
+        inc, trades = place_buy(ob, "taker", 100.0, 3)
+        (t,) = trades
+        assert t.buy_order_id == inc.order_id
+        assert t.sell_order_id == rest.order_id
+
+    def test_continuous_match_incoming_sell(self, ob):
+        rest, _ = place_buy(ob, "maker", 100.0, 5)
+        inc, (t,) = place_sell(ob, "taker", 100.0, 5)
+        assert (t.buy_order_id, t.sell_order_id) == (rest.order_id, inc.order_id)
+
+    def test_auction_cross_names_both_orders(self):
+        book = OrderBook("X")
+        book.auction_mode = True
+        bid, _ = book.place_order("b", "buy", 101.0, 5)
+        ask, _ = book.place_order("s", "sell", 100.0, 5)
+        (t,) = book.auction_execute()
+        assert (t.buy_order_id, t.sell_order_id) == (bid.order_id, ask.order_id)
+
+    def test_place_order_with_explicit_id(self, ob):
+        order, _ = ob.place_order("t", "buy", 99.0, 2, order_id="moc-abc")
+        assert order.order_id == "moc-abc"
+        assert ob.cancel_order("moc-abc", "t") is not None
+
+    def test_hand_built_trade_defaults_to_empty_ids(self):
+        t = Trade(trade_id="x", symbol="X", price=1.0, quantity=1,
+                  buyer_id="a", seller_id="b", aggressor="buy", fee=0.0,
+                  timestamp=0.0)
+        assert t.buy_order_id == "" and t.sell_order_id == ""

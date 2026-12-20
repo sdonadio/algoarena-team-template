@@ -57,6 +57,10 @@ class Trade:
     aggressor: Literal["buy", "sell"]
     fee: float   # total fee (both sides); each party pays fee / 2
     timestamp: float
+    # The two orders that met (M15 §15.2): lets the exchange tell each owner
+    # which of ITS orders this print filled. Empty for hand-built trades.
+    buy_order_id: str = ""
+    sell_order_id: str = ""
 
 
 class OrderBook:
@@ -118,11 +122,15 @@ class OrderBook:
         price: float,
         quantity: int,
         order_type: Literal["limit", "market", "ioc", "post_only"] = "limit",
+        order_id: str | None = None,
     ) -> tuple[Order, list[Trade]]:
         """Place an order. Returns (order, trades_generated).
 
         Post-only orders never take liquidity: if the price would cross the
         opposite side, the order is returned with rejected=True and no fills.
+        `order_id` overrides the generated id (the exchange passes a held
+        market-on-close order's id, so its fills name the id it was acked
+        with).
         """
         # TODO Level 5: Order-to-trade ratio enforcement
         self.stp_cancels = []
@@ -131,7 +139,7 @@ class OrderBook:
         now = time.time()
         self._seq += 1
         order = Order(
-            order_id=str(uuid.uuid4()),
+            order_id=order_id or str(uuid.uuid4()),
             team_id=team_id,
             symbol=self.symbol,
             side=side,
@@ -406,6 +414,7 @@ class OrderBook:
                     buyer_id=bid.team_id, seller_id=ask.team_id,
                     aggressor=aggressor,
                     fee=round(self.fee_rate * notional, 8), timestamp=now,
+                    buy_order_id=bid.order_id, sell_order_id=ask.order_id,
                 ))
                 self._trade_history.append((now, clearing, fill))
                 self._total_volume += fill
@@ -499,8 +508,10 @@ class OrderBook:
 
             if incoming.side == "buy":
                 buyer_id, seller_id = incoming.team_id, resting.team_id
+                buy_oid, sell_oid = incoming.order_id, resting.order_id
             else:
                 buyer_id, seller_id = resting.team_id, incoming.team_id
+                buy_oid, sell_oid = resting.order_id, incoming.order_id
 
             trade = Trade(
                 trade_id=str(uuid.uuid4()),
@@ -512,6 +523,8 @@ class OrderBook:
                 aggressor=incoming.side,
                 fee=total_fee,
                 timestamp=now,
+                buy_order_id=buy_oid,
+                sell_order_id=sell_oid,
             )
             trades.append(trade)
             self._trade_history.append((now, exec_price, fill_qty))

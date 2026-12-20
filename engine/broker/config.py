@@ -41,6 +41,86 @@ CRYPTO_SYMBOLS: list[str] = ["BTC-USD", "ETH-USD"]
 if os.environ.get("CRYPTO_SECURITIES", "false").lower() in ("true", "1", "yes"):
     EQUITY_SYMBOLS = EQUITY_SYMBOLS + CRYPTO_SYMBOLS
 
+# Commodity futures (M9): quoted whenever the venue lists them (a BookSnapshot
+# with asset_type "future" for CL1/CL2/GC1/…; see broker/feeds.py). Spread in
+# TICKS, from this many bps of the mark (never under 2 ticks); size in
+# contracts — one CL contract is ~$70k of crude, so the touch is small.
+FUTURES_SPREAD_BPS = float(os.environ.get("FUTURES_SPREAD_BPS", "10"))
+FUTURES_QUOTE_SIZE = int(os.environ.get("FUTURES_QUOTE_SIZE", "1"))
+# Bonds (M10): quoted in YIELD around the venue mark — bid at y + half,
+# ask at y − half (bp), shifted by BOND_SKEW_BP_PER_DV01 × the desk's DV01
+# ($/bp; long duration → yields up → sell). Size in bonds ($1,000 face).
+BOND_HALF_SPREAD_BP = float(os.environ.get("BOND_HALF_SPREAD_BP", "1.0"))
+BOND_SKEW_BP_PER_DV01 = float(os.environ.get("BOND_SKEW_BP_PER_DV01", "0.002"))
+BOND_QUOTE_SIZE = int(os.environ.get("BOND_QUOTE_SIZE", "5"))
+# MBS pools and ABS tranches (M13 §13.5): quoted in PRICE, MBS_HALF_TICKS
+# ticks (1/32) either side of the venue mark — an 8-tick market — and leaned
+# by effective duration: the price shift is eff_duration × MBS_SKEW_BP_PER_DV01
+# × the desk's DV01 (a long-duration desk cheapens its quotes to get flat).
+MBS_HALF_TICKS = int(os.environ.get("MBS_HALF_TICKS", "4"))
+MBS_SKEW_BP_PER_DV01 = float(os.environ.get("MBS_SKEW_BP_PER_DV01", "0.002"))
+MBS_QUOTE_SIZE = int(os.environ.get("MBS_QUOTE_SIZE", "5"))
+# Credit default swaps (M21 §21.10): quoted in SPREAD (bp) around the venue
+# mark, half-spread max(CDS_MIN_HALF_BP, CDS_HALF_FRAC × spread), the
+# off-the-run index twice as wide, skewed by CDS_SKEW_BP_PER_CS01 bp per $/bp
+# of the desk's CS01 (long protection → quotes lower to sell it back).
+CDS_MIN_HALF_BP = float(os.environ.get("CDS_MIN_HALF_BP", "1.0"))
+CDS_HALF_FRAC = float(os.environ.get("CDS_HALF_FRAC", "0.05"))
+CDS_SKEW_BP_PER_CS01 = float(os.environ.get("CDS_SKEW_BP_PER_CS01", "0.005"))
+CDS_QUOTE_SIZE = int(os.environ.get("CDS_QUOTE_SIZE", "2"))
+# Volatility products (M23 §23.7): VX quoted around the venue fair with a
+# VX_HALF_SPREAD-point half-spread, variance swaps in vol points around the
+# seasoned strike with VARSWAP_HALF_SPREAD; both shifted by −VOL_SKEW_PER_VEGA
+# points per $ of the desk's net vega (long vega → quotes lower).
+VX_HALF_SPREAD = float(os.environ.get("VX_HALF_SPREAD", "0.10"))
+VARSWAP_HALF_SPREAD = float(os.environ.get("VARSWAP_HALF_SPREAD", "0.25"))
+VOL_SKEW_PER_VEGA = float(os.environ.get("VOL_SKEW_PER_VEGA", "0.00005"))
+VOL_QUOTE_SIZE = int(os.environ.get("VOL_QUOTE_SIZE", "2"))
+# Hybrids (M25 §25.7): convertibles quoted in price per 100 around the
+# venue's model (instrument_mark clean) ∓ CB_HALF_SPREAD points, shifted by
+# −CB_SKEW_PTS_PER_BOND per bond of DELTA-ADJUSTED inventory (the bonds the
+# desk's short stock does not hedge); preferreds around the YTW mark ∓
+# PFD_HALF_SPREAD, shifted by −PFD_SKEW_PER_SHARE per share held.
+CB_HALF_SPREAD = float(os.environ.get("CB_HALF_SPREAD", "0.25"))
+CB_SKEW_PTS_PER_BOND = float(os.environ.get("CB_SKEW_PTS_PER_BOND", "0.01"))
+PFD_HALF_SPREAD = float(os.environ.get("PFD_HALF_SPREAD", "0.05"))
+PFD_SKEW_PER_SHARE = float(os.environ.get("PFD_SKEW_PER_SHARE", "0.0002"))
+HYBRID_QUOTE_SIZE = int(os.environ.get("HYBRID_QUOTE_SIZE", "5"))
+# Listed options (M12 §12.7): quoted when the venue lists them (a protocol-2
+# connection — set BROKER_PROTOCOL=2 — receives the SecurityDef terms and the
+# instrument_mark greeks the quote needs). Quoted IN VOL: bid/ask vol = the
+# venue's iv_mark ∓ OPTION_HALF_SPREAD_VOL_PTS vol points, turned into prices
+# by the pricer; skewed against the book's net delta. BROKER_DELTA_HEDGE
+# turns on the hedge_delta() step: trade the underlying whenever
+# |net delta| > DELTA_BAND shares.
+OPTION_HALF_SPREAD_VOL_PTS = float(os.environ.get("OPTION_HALF_SPREAD_VOL_PTS", "1.5"))
+OPTION_QUOTE_SIZE = int(os.environ.get("OPTION_QUOTE_SIZE", "1"))
+OPTION_RATE = float(os.environ.get("OPTION_RATE", "0.045"))
+BROKER_DELTA_HEDGE = os.environ.get("BROKER_DELTA_HEDGE", "false").lower() in ("true", "1", "yes")
+DELTA_BAND = int(os.environ.get("DELTA_BAND", "200"))
+# Handshake protocol. 1 (default) = exactly the pre-M8 messages. 2 also
+# receives SecurityDef (multiplier, tick, expiry) and BookSnapshot
+# instrument_mark (carry, days to expiry) — what the derived futures centre
+# needs when the venue mark is missing. Defaults to 2 when the commodity
+# listings are switched on for this deployment.
+PROTOCOL = int(os.environ.get(
+    "BROKER_PROTOCOL",
+    "2" if os.environ.get("COMMODITIES_SECURITIES", "false").lower()
+    in ("true", "1", "yes") else "1"))
+
+# FX pairs (M11): quoted whenever the venue lists them (BookSnapshot
+# asset_type "fx"). Spread in PIPS (the pair's tick), size in lots of 1,000
+# base-currency units; the quote is skewed against the desk's exposure in the
+# pair's BASE currency (PortfolioUpdate.fx_exposure, protocol 2): at
+# FX_SKEW_FULL_USD of exposure the whole quote shifts FX_MAX_SKEW_PIPS pips.
+FX_SPREAD_PIPS = float(os.environ.get("FX_SPREAD_PIPS", "2"))
+FX_MAX_SKEW_PIPS = float(os.environ.get("FX_MAX_SKEW_PIPS", "3"))
+FX_SKEW_FULL_USD = float(os.environ.get("FX_SKEW_FULL_USD", "250000"))
+# An FX deployment needs SecurityDef / fx_exposure: protocol 2 by default.
+if (os.environ.get("FX_SECURITIES", "false").lower() in ("true", "1", "yes")
+        and "BROKER_PROTOCOL" not in os.environ):
+    PROTOCOL = 2
+
 # Yahoo Finance poll interval in seconds (yfinance has no WebSocket feed).
 YAHOO_POLL_INTERVAL: float = float(os.environ.get("YAHOO_POLL_INTERVAL", "5"))
 
@@ -79,6 +159,11 @@ QUOTE_BURST_SYMBOLS = int(os.environ.get("QUOTE_BURST_SYMBOLS", "2"))
 # the symbol order every pass so nothing starves behind the budget.
 REQUOTE_MSG_BUDGET_PER_SEC = float(
     os.environ.get("REQUOTE_MSG_BUDGET_PER_SEC", "20"))
+
+# M16 world weeks: spread multiplier on emerging-market names and their
+# currency pairs (a region with a settlement lag or a controlled currency,
+# from WORLD_STATUS). Inert outside a world week.
+EM_SPREAD_MULT = float(os.environ.get("EM_SPREAD_MULT", "2.0"))
 
 # Seconds for the quote centre to close half the gap to the external (Yahoo)
 # reference. Slow on purpose: Yahoo is a 5-second poll of a different market,
